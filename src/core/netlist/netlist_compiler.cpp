@@ -164,6 +164,46 @@ std::string ensure_spice_prefix(const std::string& prefix, const std::string& id
     return prefix + id;
 }
 
+bool requires_spice_model(const std::string& prefix) {
+    return prefix == "D" || prefix == "Q" || prefix == "M" || prefix == "S";
+}
+
+// Built-in standard SPICE .model cards used when a component references a common model
+// without an explicit inline model_card or .model directive.
+std::optional<std::string> builtin_model_card(const std::string& model_name) {
+    const std::string upper = to_upper(trim(model_name));
+    if (upper == "1N4148" || upper == "D_DEFAULT") {
+        return ".model " + model_name + " D(Is=2.52e-9 Rs=0.568 N=1.752 Cjo=4p M=0.4 tt=20n)";
+    }
+    if (upper == "1N4007") {
+        return ".model " + model_name + " D(Is=7.02e-9 Rs=0.034 N=1.808 Cjo=26p M=0.333 tt=5u)";
+    }
+    if (upper == "2N2222") {
+        return ".model " + model_name + " NPN(Is=14.34f Bf=255.9 Vaf=74.03 Ikf=0.2847 Cje=22.01p Cjc=7.306p)";
+    }
+    if (upper == "2N7000") {
+        return ".model " + model_name + " NMOS(Level=1 Vto=2.0 Kp=0.12 Rd=0.5 Rs=0.5)";
+    }
+    if (upper == "SW_IDEAL") {
+        return ".model " + model_name + " SW(Vt=2.5 Vh=0.1 Ron=0.1 Roff=1e9)";
+    }
+    return std::nullopt;
+}
+
+bool has_explicit_model_directive(const SchematicDocument& doc, const std::string& model_name) {
+    const std::string target = to_lower(trim(model_name));
+    if (target.empty()) return false;
+    for (const auto& d : doc.directives) {
+        if (d.type != SimulationDirective::Type::Model && d.type != SimulationDirective::Type::Raw) continue;
+        std::istringstream iss(d.raw_text);
+        std::string kw, name;
+        if (iss >> kw >> name && to_lower(kw) == ".model" && to_lower(name) == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::optional<double> parse_spice_number(const std::string& text) noexcept {
@@ -195,11 +235,10 @@ std::optional<double> parse_spice_number(const std::string& text) noexcept {
     else if (starts_with("t")) scale = 1e12;
     else if (starts_with("g")) scale = 1e9;
     else if (starts_with("k")) scale = 1e3;
+    else if (starts_with("farad")) scale = 1.0;
     else if (starts_with("hz") || starts_with("v") || starts_with("a") ||
-             starts_with("ohm") || starts_with("s") || starts_with("f")) {
-        // Distinguish bare "f" (femto) from "farad".
-        if (suffix == "f") scale = 1e-15;
-        else scale = 1.0;
+             starts_with("ohm") || starts_with("s")) {
+        scale = 1.0;
     } else if (starts_with("m")) scale = 1e-3;
     else if (starts_with("u")) scale = 1e-6;
     else if (starts_with("n")) scale = 1e-9;
@@ -310,6 +349,20 @@ CompiledNetlist compile_netlist(const SchematicDocument& doc,
                 DiagnosticCode::ShortCircuit,
                 "Multiple digital outputs driving net '" + net.name + "'",
                 dig_outputs[1].component_id, dig_outputs[1].pin_id, net.name
+            });
+        }
+    }
+
+    // 2d. Validation: Semiconductor / switch primitives require a model name.
+    for (const auto& comp : doc.components) {
+        const Symbol* sym = doc.find_symbol(comp.symbol_id);
+        const std::string prefix = resolve_prefix(comp, sym);
+        if (requires_spice_model(prefix) && trim(comp.model_name).empty() && trim(comp.value).empty()) {
+            out.diagnostics.push_back({
+                DiagnosticSeverity::Error,
+                DiagnosticCode::MissingModel,
+                "Component '" + comp.id + "' (" + prefix + ") requires a SPICE model name (e.g. 1N4148, 2N2222, 2N7000, SW_IDEAL)",
+                comp.id, "", ""
             });
         }
     }
@@ -523,6 +576,13 @@ CompiledNetlist compile_netlist(const SchematicDocument& doc,
 
         if (!comp.model_card.empty() && emitted_models.insert(comp.model_card).second) {
             sp << comp.model_card << "\n";
+        } else if (comp.model_card.empty() && !comp.model_name.empty() &&
+                   !has_explicit_model_directive(doc, comp.model_name)) {
+            if (auto card = builtin_model_card(comp.model_name)) {
+                if (emitted_models.insert(*card).second) {
+                    sp << *card << "\n";
+                }
+            }
         }
     }
 
