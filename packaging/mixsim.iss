@@ -5,7 +5,7 @@
 
 [Setup]
 AppName=MixSim
-AppVersion=1.0.0
+AppVersion=0.1.0
 AppPublisher=MixSim
 DefaultDirName={autopf}\MixSim
 DefaultGroupName=MixSim
