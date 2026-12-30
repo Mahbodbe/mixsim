@@ -6,12 +6,84 @@ import json
 import os
 import re
 import shutil
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
 WORKSPACE_FILE = "mixsim_workspace.json"
 _INVALID_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def set_window_app_id(
+    widget: object,
+    app_id: str,
+    icon_path: Optional[Path] = None,
+    display_name: Optional[str] = None,
+) -> bool:
+    """Assign a per-window Windows AppUserModelID so taskbar buttons stay separate."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import POINTER, Structure, byref, c_ubyte, c_uint16, c_uint32, c_uint64, c_void_p, c_wchar_p, cast, windll
+        from ctypes.wintypes import HWND
+
+        class _GUID(Structure):
+            _fields_ = [
+                ("Data1", c_uint32),
+                ("Data2", c_uint16),
+                ("Data3", c_uint16),
+                ("Data4", c_ubyte * 8),
+            ]
+
+        class _PROPERTYKEY(Structure):
+            _fields_ = [("fmtid", _GUID), ("pid", c_uint32)]
+
+        class _PROPVARIANT(Structure):
+            _fields_ = [
+                ("vt", c_uint16),
+                ("wReserved1", c_uint16),
+                ("wReserved2", c_uint16),
+                ("wReserved3", c_uint16),
+                ("pwszVal", c_wchar_p),
+                ("_pad", c_uint64),
+            ]
+
+        iid_store = _GUID(0x886D8EEB, 0x8CF2, 0x4446, (c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99))
+        fmt_aumid = _GUID(0x9F4C2855, 0x9F79, 0x4B39, (c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3))
+
+        hwnd = int(widget.winId())  # type: ignore[attr-defined]
+        store = c_void_p()
+        sh_get = windll.shell32.SHGetPropertyStoreForWindow
+        sh_get.argtypes = [HWND, c_void_p, POINTER(c_void_p)]
+        sh_get.restype = ctypes.c_long
+        if sh_get(HWND(hwnd), byref(iid_store), byref(store)) != 0 or not store.value:
+            return False
+
+        vtable = cast(store, POINTER(POINTER(c_void_p))).contents
+        set_value = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(_PROPERTYKEY), POINTER(_PROPVARIANT))(vtable[6])
+        commit = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p)(vtable[7])
+        release = ctypes.WINFUNCTYPE(c_uint32, c_void_p)(vtable[2])
+
+        def _put(pid: int, text: str) -> None:
+            key = _PROPERTYKEY(fmt_aumid, pid)
+            pv = _PROPVARIANT()
+            pv.vt = 31  # VT_LPWSTR
+            pv.pwszVal = text
+            set_value(store, byref(key), byref(pv))
+
+        try:
+            _put(5, app_id)  # PKEY_AppUserModel_ID
+            if icon_path is not None and icon_path.is_file():
+                _put(3, str(icon_path.resolve()))  # PKEY_AppUserModel_RelaunchIconResource
+            if display_name:
+                _put(4, display_name)  # PKEY_AppUserModel_RelaunchDisplayNameResource
+            return commit(store) == 0
+        finally:
+            release(store)
+    except Exception:
+        return False
 
 
 def _safe_stem(name: str, strip_ext: tuple[str, ...] = ()) -> str:
@@ -37,6 +109,7 @@ class Workspace:
     root: Path
     name: str
     active_schematic: str = ""
+    open_schematics: list[str] = field(default_factory=list)
 
     @property
     def manifest_path(self) -> Path:
@@ -73,6 +146,7 @@ class Workspace:
             "version": 1,
             "name": self.name,
             "active_schematic": self.active_schematic,
+            "open_schematics": list(self.open_schematics),
         }
         self.manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -96,7 +170,13 @@ class Workspace:
         if not self.sim_dir.is_dir():
             return []
         return sorted(
-            (p for p in self.sim_dir.iterdir() if p.is_file() and p.suffix.lower() in (".bin", ".mxsw")),
+            (
+                p for p in self.sim_dir.iterdir()
+                if p.is_file() and (
+                    p.suffix.lower() in (".bin", ".mxsw")
+                    or p.name.lower().endswith(".gtkw.json")
+                )
+            ),
             key=lambda p: p.name.lower(),
         )
 
@@ -108,9 +188,31 @@ class Workspace:
         schs = self.list_schematics()
         return schs[0] if schs else None
 
+    def set_open_schematics(self, paths: list[Path]) -> None:
+        rels: list[str] = []
+        root_res = self.root.resolve()
+        for p in paths:
+            if self._is_inside(p):
+                rel = p.resolve().relative_to(root_res).as_posix()
+                if rel not in rels:
+                    rels.append(rel)
+        self.open_schematics = rels
+        self.save()
+
+    def open_schematic_paths(self) -> list[Path]:
+        out: list[Path] = []
+        for rel in self.open_schematics:
+            p = (self.root / rel).resolve()
+            if p.is_file() and self._is_inside(p):
+                out.append(p)
+        return out
+
     def set_active_schematic(self, path: Path) -> None:
         if self._is_inside(path):
-            self.active_schematic = path.resolve().relative_to(self.root.resolve()).as_posix()
+            rel = path.resolve().relative_to(self.root.resolve()).as_posix()
+            self.active_schematic = rel
+            if rel not in self.open_schematics:
+                self.open_schematics.append(rel)
             self.save()
 
     def sim_output_for(self, schematic_path: Optional[Path], fallback_title: str = "sim") -> Path:
@@ -180,9 +282,16 @@ class Workspace:
         if dst.exists():
             raise FileExistsError(f"Target already exists: {dst.name}")
         old_rel = src.relative_to(self.root.resolve()).as_posix()
+        new_rel = dst.relative_to(self.root.resolve()).as_posix()
         src.rename(dst)
+        changed = False
         if self.active_schematic == old_rel:
-            self.active_schematic = dst.relative_to(self.root.resolve()).as_posix()
+            self.active_schematic = new_rel
+            changed = True
+        if old_rel in self.open_schematics:
+            self.open_schematics = [new_rel if r == old_rel else r for r in self.open_schematics]
+            changed = True
+        if changed:
             self.save()
         return dst
 
@@ -194,12 +303,18 @@ class Workspace:
             raise ValueError("Cannot delete workspace manifest.")
         old_rel = src.relative_to(self.root.resolve()).as_posix()
         src.unlink()
+        changed = False
+        if old_rel in self.open_schematics:
+            self.open_schematics = [r for r in self.open_schematics if r != old_rel]
+            changed = True
         if self.active_schematic == old_rel:
             remaining = self.list_schematics()
             self.active_schematic = (
                 remaining[0].resolve().relative_to(self.root.resolve()).as_posix()
                 if remaining else ""
             )
+            changed = True
+        if changed:
             self.save()
 
     def portable_path(self, target: Path, base_dir: Path) -> str:
@@ -237,6 +352,7 @@ def open_workspace(path: Path) -> Workspace:
         root=manifest.parent,
         name=str(raw.get("name") or manifest.parent.name),
         active_schematic=str(raw.get("active_schematic", "")),
+        open_schematics=[str(x) for x in raw.get("open_schematics", [])],
     )
     ws.ensure_dirs()
     return ws

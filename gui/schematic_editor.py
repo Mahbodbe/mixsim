@@ -39,8 +39,11 @@ from PyQt6.QtGui import (
     QPainterPathStroker,
     QPen,
     QPolygonF,
+    QSyntaxHighlighter,
+    QTextCharFormat,
     QTransform,
     QUndoCommand,
+    QUndoGroup,
     QUndoStack,
 )
 from PyQt6.QtWidgets import (
@@ -72,6 +75,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QStatusBar,
+    QStyle,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -93,6 +97,7 @@ from workspace import (  # noqa: E402
     create_workspace,
     init_workspace,
     open_workspace,
+    set_window_app_id,
 )
 
 ROOT = _GUI_DIR.parent
@@ -564,22 +569,26 @@ def make_mixed_signal_example() -> SchematicDoc:
     return doc
 
 
+def _junction_points_from(
+    segments: list[tuple[tuple[int, int], tuple[int, int]]],
+    pin_points: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    counts: dict[tuple[int, int], int] = {}
+    for a, b in segments:
+        counts[a] = counts.get(a, 0) + 1
+        counts[b] = counts.get(b, 0) + 1
+    for pt in pin_points:
+        counts[pt] = counts.get(pt, 0) + 1
+    pts = list(counts.keys())
+    t_junctions = {pt for a, b in segments for pt in pts if point_strictly_inside(pt, a, b)}
+    return sorted(p for p, cnt in counts.items() if cnt >= 3 or p in t_junctions)
+
+
 def find_junction_points(doc: SchematicDoc) -> list[tuple[int, int]]:
     """Return grid points needing a visual junction dot (never bare crossings)."""
-    counts: dict[tuple[int, int], int] = {}
-    for w in doc.wires:
-        counts[w.start] = counts.get(w.start, 0) + 1
-        counts[w.end] = counts.get(w.end, 0) + 1
-    for c in doc.components:
-        for p in doc.effective_pins(c):
-            pt = c.pin_world_pos(p)
-            counts[pt] = counts.get(pt, 0) + 1
-
-    pts = list(counts.keys())
-    t_junctions = {
-        pt for w in doc.wires for pt in pts if point_strictly_inside(pt, w.start, w.end)
-    }
-    return sorted(p for p, cnt in counts.items() if cnt >= 3 or p in t_junctions)
+    segments = [(w.start, w.end) for w in doc.wires]
+    pin_points = [c.pin_world_pos(p) for c in doc.components for p in doc.effective_pins(c)]
+    return _junction_points_from(segments, pin_points)
 
 
 def _default_value(symbol_id: str) -> str:
@@ -813,6 +822,56 @@ def compute_connected_wire_updates(
             cur = dmap.get(w.id, (0, 0))
             dmap[w.id] = (dx, cur[1])
 
+    # Keep any wire that started orthogonal from turning diagonal (e.g. T-junction or blocked corner).
+    for w in doc.wires:
+        if w.id in wire_deltas:
+            continue
+        is_h = _wire_is_h(w.start, w.end)
+        is_v = _wire_is_v(w.start, w.end)
+        if not (is_h or is_v):
+            continue
+        sd = start_d.get(w.id, (0, 0))
+        ed = end_d.get(w.id, (0, 0))
+        ns = (w.start[0] + sd[0], w.start[1] + sd[1])
+        ne = (w.end[0] + ed[0], w.end[1] + ed[1])
+        if ns[0] == ne[0] or ns[1] == ne[1]:
+            continue
+        slide_start = sd == (0, 0) and ed != (0, 0)
+        old_orig = w.start if slide_start else w.end
+        old_pt = ns if slide_start else ne
+        if is_h:
+            new_pt = (old_pt[0], ne[1] if slide_start else ns[1])
+            dmap = start_d if slide_start else end_d
+            cur = dmap.get(w.id, (0, 0))
+            dmap[w.id] = (cur[0], cur[1] + new_pt[1] - old_pt[1])
+        else:
+            new_pt = (ne[0] if slide_start else ns[0], old_pt[1])
+            dmap = start_d if slide_start else end_d
+            cur = dmap.get(w.id, (0, 0))
+            dmap[w.id] = (cur[0] + new_pt[0] - old_pt[0], cur[1])
+
+        has_other_end = old_orig in fixed_pin_pts or any(
+            ow.id != w.id and (ow.start == old_orig or ow.end == old_orig)
+            for ow in doc.wires
+        )
+        rail_anchor = old_pt
+        on_rail = False
+        if not has_other_end:
+            for rw in doc.wires:
+                if rw.id == w.id or not point_strictly_inside(old_orig, rw.start, rw.end):
+                    continue
+                rs = (rw.start[0] + start_d.get(rw.id, (0, 0))[0], rw.start[1] + start_d.get(rw.id, (0, 0))[1])
+                re_ = (rw.end[0] + end_d.get(rw.id, (0, 0))[0], rw.end[1] + end_d.get(rw.id, (0, 0))[1])
+                if point_on_segment(new_pt, rs, re_):
+                    on_rail = True
+                    break
+                if _wire_is_h(rs, re_):
+                    rail_anchor = (min(max(new_pt[0], min(rs[0], re_[0])), max(rs[0], re_[0])), rs[1])
+                elif _wire_is_v(rs, re_):
+                    rail_anchor = (rs[0], min(max(new_pt[1], min(rs[1], re_[1])), max(rs[1], re_[1])))
+        if not on_rail:
+            _add_stub(rail_anchor, new_pt, horizontal_first=False)
+
     updates: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
     for w in doc.wires:
         sd = start_d.get(w.id, (0, 0))
@@ -832,22 +891,60 @@ def compute_connected_wire_updates(
             if old_pt in fixed_pin_pts and not point_on_segment(old_pt, ns, ne):
                 _add_stub(old_pt, new_pt, horizontal_first=False)
 
-    # Keep fixed pins sitting strictly inside a moved wire (T-junction) connected via a stub.
-    for wid in updates:
+    # Zero-length labeled wire sitting on both a fixed and moving pin stretches orthogonally between them.
+    for w in doc.wires:
+        if w.id in wire_deltas or w.start != w.end:
+            continue
+        if w.start in moving_pin_pts and w.start in fixed_pin_pts:
+            dx, dy = moving_pin_pts[w.start]
+            end_pt = (w.start[0] + dx, w.start[1] + dy)
+            mid = (end_pt[0], w.start[1]) if dx else end_pt
+            updates[w.id] = (w.start, mid)
+            if mid != end_pt:
+                _add_stub(mid, end_pt, horizontal_first=False)
+
+    # Keep fixed pins and T-junction wire endpoints sitting strictly inside a moved wire connected.
+    t_wire_pts: dict[tuple[int, int], list[tuple[WireDef, bool]]] = {}
+    for ow in doc.wires:
+        if ow.id in wire_deltas:
+            continue
+        if ow.id not in start_d:
+            t_wire_pts.setdefault(ow.start, []).append((ow, True))
+        if ow.id not in end_d:
+            t_wire_pts.setdefault(ow.end, []).append((ow, False))
+
+    for wid in list(updates):
         w = wire_by_id[wid]
         ns, ne = updates[wid]
-        for pin_pt in fixed_pin_pts:
-            if not point_strictly_inside(pin_pt, w.start, w.end):
+        for pt in fixed_pin_pts | set(t_wire_pts):
+            if not point_strictly_inside(pt, w.start, w.end):
                 continue
-            if point_on_segment(pin_pt, ns, ne):
+            if point_on_segment(pt, ns, ne):
                 continue
             if _wire_is_h(ns, ne):
-                anchor = (min(max(pin_pt[0], min(ns[0], ne[0])), max(ns[0], ne[0])), ns[1])
+                anchor = (min(max(pt[0], min(ns[0], ne[0])), max(ns[0], ne[0])), ns[1])
             elif _wire_is_v(ns, ne):
-                anchor = (ns[0], min(max(pin_pt[1], min(ns[1], ne[1])), max(ns[1], ne[1])))
+                anchor = (ns[0], min(max(pt[1], min(ns[1], ne[1])), max(ns[1], ne[1])))
             else:
-                anchor = pin_pt
-            _add_stub(pin_pt, anchor, horizontal_first=False)
+                anchor = pt
+            need_stub = pt in fixed_pin_pts
+            for ow, is_start in t_wire_pts.get(pt, []):
+                if ow.id == wid:
+                    continue
+                if (_wire_is_h(ns, ne) and _wire_is_v(ow.start, ow.end) and anchor[0] == pt[0]) or (
+                    _wire_is_v(ns, ne) and _wire_is_h(ow.start, ow.end) and anchor[1] == pt[1]
+                ):
+                    dmap = start_d if is_start else end_d
+                    dmap[ow.id] = (anchor[0] - pt[0], anchor[1] - pt[1])
+                    os_, oe_ = (
+                        (ow.start[0] + start_d.get(ow.id, (0, 0))[0], ow.start[1] + start_d.get(ow.id, (0, 0))[1]),
+                        (ow.end[0] + end_d.get(ow.id, (0, 0))[0], ow.end[1] + end_d.get(ow.id, (0, 0))[1]),
+                    )
+                    updates[ow.id] = (os_, oe_)
+                else:
+                    need_stub = True
+            if need_stub:
+                _add_stub(pt, anchor, horizontal_first=False)
 
     # Moving pins sitting strictly inside a wire (T-junction) get an orthogonal stub back to the wire.
     for old_pt, delta in moving_pin_pts.items():
@@ -900,11 +997,13 @@ class MoveComponentsCommand(QUndoCommand):
             list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]]
         ] = None,
         added_wires: Optional[list[WireDef]] = None,
+        removed_wires: Optional[list[tuple[int, WireDef]]] = None,
     ) -> None:
         super().__init__("Move component(s)" if moves else "Move wire(s)")
         self.doc, self.moves, self.on_change = doc, list(moves), on_change
         self.wire_updates = list(wire_updates or [])
         self.added_wires = [copy.deepcopy(w) for w in (added_wires or [])]
+        self.removed_wires = [(i, copy.deepcopy(w)) for i, w in (removed_wires or [])]
 
     def _apply(self, use_new: bool) -> None:
         by_id = {c.id: c for c in self.doc.components}
@@ -916,17 +1015,22 @@ class MoveComponentsCommand(QUndoCommand):
             if wid in w_by_id:
                 w_by_id[wid].start = ns if use_new else os_
                 w_by_id[wid].end = ne if use_new else oe
-        self.on_change()
 
     def redo(self) -> None:
+        self._apply(True)
+        for i, _ in reversed(self.removed_wires):
+            self.doc.wires.pop(i)
         for w in self.added_wires:
             self.doc.wires.append(copy.deepcopy(w))
-        self._apply(True)
+        self.on_change()
 
     def undo(self) -> None:
         for _ in self.added_wires:
             self.doc.wires.pop()
+        for i, w in self.removed_wires:
+            self.doc.wires.insert(i, copy.deepcopy(w))
         self._apply(False)
+        self.on_change()
 
 
 class RotateComponentCommand(QUndoCommand):
@@ -1198,6 +1302,7 @@ class ComponentItem(QGraphicsItem):
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
+        self.setAcceptHoverEvents(True)
         self.setZValue(2)
 
     def _make_label(self) -> str:
@@ -1258,9 +1363,15 @@ class ComponentItem(QGraphicsItem):
         path.addRect(self._body_rect)
         return path
 
-    def paint(self, p: QPainter, _opt, _widget=None) -> None:  # noqa: N802
+    def paint(self, p: QPainter, opt, _widget=None) -> None:  # noqa: N802
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         color = SYM_ERROR if self.highlighted else (SYM_SELECTED if self.isSelected() else SYM_COLOR)
+        sc = self.scene()
+        hovered = (
+            bool(opt.state & QStyle.StateFlag.State_MouseOver)
+            and isinstance(sc, SchematicScene)
+            and sc.mode == "select"
+        )
 
         if self.highlighted:
             p.setPen(QPen(SYM_ERROR, 1.2, Qt.PenStyle.DashLine))
@@ -1270,6 +1381,10 @@ class ComponentItem(QGraphicsItem):
             p.setPen(QPen(QColor(255, 209, 102, 110), 1.0, Qt.PenStyle.DotLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self._body_rect.adjusted(2, 2, -2, -2))
+        elif hovered:
+            p.setPen(QPen(QColor(86, 207, 225, 110), 1.0, Qt.PenStyle.DotLine))
+            p.setBrush(QBrush(QColor(86, 207, 225, 18)))
+            p.drawRoundedRect(self._body_rect.adjusted(2, 2, -2, -2), 4, 4)
 
         _draw_symbol(p, self.comp.symbol_id, self._pins, self._pt, color)
 
@@ -1301,6 +1416,7 @@ class WireItem(QGraphicsLineItem):
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
             | QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges
         )
+        self.setAcceptHoverEvents(True)
         self.setZValue(1)
 
     def setLine(self, *args) -> None:  # noqa: N802
@@ -1335,10 +1451,18 @@ class WireItem(QGraphicsLineItem):
             path.addRect(self._label_rect)
         return path
 
-    def paint(self, p: QPainter, _opt, _widget=None) -> None:  # noqa: N802
+    def paint(self, p: QPainter, opt, _widget=None) -> None:  # noqa: N802
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        col = WIRE_SELECTED if self.isSelected() else WIRE_COLOR
-        p.setPen(QPen(col, 2.4 if self.isSelected() else 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        sc = self.scene()
+        hovered = (
+            bool(opt.state & QStyle.StateFlag.State_MouseOver)
+            and isinstance(sc, SchematicScene)
+            and sc.mode == "select"
+        )
+        selected = self.isSelected()
+        col = WIRE_SELECTED if selected else (QColor("#9be7f5") if hovered else WIRE_COLOR)
+        width = 2.4 if selected else (2.4 if hovered else 1.8)
+        p.setPen(QPen(col, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(self.line())
         if self.wire.label:
             p.setPen(Qt.PenStyle.NoPen)
@@ -1405,6 +1529,10 @@ class SchematicScene(QGraphicsScene):
         self._last_cursor_pt: tuple[int, int] = (0, 0)
         self._drag_starts: dict[str, tuple[int, int]] = {}
         self._wire_drag_starts: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+        self._drag_press_pos: Optional[tuple[float, float]] = None
+        self._last_drag_delta: Optional[tuple[int, int]] = None
+        self._active_wire_lines: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+        self._saved_junctions: Optional[list[tuple[int, int]]] = None
         self._stub_preview = QGraphicsPathItem()
         self._stub_preview.setPen(QPen(WIRE_COLOR, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         self._stub_preview.setZValue(1)
@@ -1421,29 +1549,30 @@ class SchematicScene(QGraphicsScene):
         if self._stub_preview.scene() is self:
             self.removeItem(self._stub_preview)
 
+    def _set_view_cursor(self, shape: Qt.CursorShape) -> None:
+        for v in self.views():
+            v.viewport().setCursor(shape)
+
     def _restore_drag_wires(self) -> None:
-        for w in self.doc.wires:
-            it = self._wire_items.get(w.id)
-            if it is not None and w.id not in self._wire_drag_starts:
+        for wid in list(self._active_wire_lines):
+            it = self._wire_items.get(wid)
+            w = next((w for w in self.doc.wires if w.id == wid), None)
+            if it is not None and w is not None:
                 it.setLine(QLineF(w.start[0], w.start[1], w.end[0], w.end[1]))
+        self._active_wire_lines.clear()
+        if self._saved_junctions is not None:
+            self._junctions = self._saved_junctions
+            self._saved_junctions = None
+            self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
         self._clear_stub_preview()
 
-    def _current_drag_deltas(self) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
-        comp_deltas: dict[str, tuple[int, int]] = {}
-        for cid, old_pos in self._drag_starts.items():
-            it = self._comp_items.get(cid)
-            if it is not None:
-                np = snap_pt(it.pos().x(), it.pos().y())
-                if np != old_pos:
-                    comp_deltas[cid] = (np[0] - old_pos[0], np[1] - old_pos[1])
-        wire_deltas: dict[str, tuple[int, int]] = {}
-        for wid in self._wire_drag_starts:
-            it = self._wire_items.get(wid)
-            if it is not None:
-                dx, dy = snap_pt(it.pos().x(), it.pos().y())
-                if dx or dy:
-                    wire_deltas[wid] = (dx, dy)
-        return comp_deltas, wire_deltas
+    def _reset_drag_state(self) -> None:
+        self._drag_starts.clear()
+        self._wire_drag_starts.clear()
+        self._drag_press_pos = None
+        self._last_drag_delta = None
+        self._active_wire_lines.clear()
+        self._saved_junctions = None
 
     def cancel_active_drag(self) -> None:
         if not self._drag_starts and not self._wire_drag_starts:
@@ -1457,8 +1586,9 @@ class SchematicScene(QGraphicsScene):
             if it is not None:
                 it.setPos(0, 0)
         self._restore_drag_wires()
-        self._drag_starts.clear()
-        self._wire_drag_starts.clear()
+        self._reset_drag_state()
+        if self.mode == "select":
+            self._set_view_cursor(Qt.CursorShape.ArrowCursor)
 
     def set_mode(self, mode: str, symbol_id: Optional[str] = None) -> None:
         self.cancel_active_drag()
@@ -1467,6 +1597,7 @@ class SchematicScene(QGraphicsScene):
         self.place_rotation = 0
         self.place_mirrored = False
         self.wire_start = None
+        self._reset_drag_state()
         self._clear_preview()
         if mode == "wire":
             self.status_hint.emit("Wire mode: click pin/grid to route | Tab/Space: flip bend | Right-click/Esc: select")
@@ -1534,6 +1665,7 @@ class SchematicScene(QGraphicsScene):
             set(select_wires) if select_wires is not None
             else {it.wire.id for it in self.selectedItems() if isinstance(it, WireItem)}
         )
+        self._reset_drag_state()
         self._clear_preview()
         self.blockSignals(True)
         self.clear()
@@ -1648,6 +1780,25 @@ class SchematicScene(QGraphicsScene):
         elif self.mode != "select":
             self.set_mode("select")
 
+    def _pick_wire_near(self, pos: QPointF, scale: float) -> Optional[WireItem]:
+        if scale >= 1.0:
+            return None
+        tol = min(20.0, 8.0 / max(scale, 0.2))
+        best: Optional[WireItem] = None
+        best_d = tol
+        px, py = pos.x(), pos.y()
+        for it in self._wire_items.values():
+            ln = it.line()
+            ax, ay, bx, by = ln.x1(), ln.y1(), ln.x2(), ln.y2()
+            dx, dy = bx - ax, by - ay
+            len_sq = dx * dx + dy * dy
+            t = 0.0 if len_sq == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
+            d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            if d <= best_d:
+                best_d = d
+                best = it
+        return best
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.scenePos()
         if event.button() == Qt.MouseButton.RightButton:
@@ -1656,11 +1807,10 @@ class SchematicScene(QGraphicsScene):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            pin_pt = self._hit_pin(pos)
-            gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
-            self._last_cursor_pt = gpt
-
             if self.mode == "place" and self.place_symbol_id:
+                pin_pt = self._hit_pin(pos)
+                gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
+                self._last_cursor_pt = gpt
                 comp = ComponentDef(
                     id=self.doc.next_comp_id(self.place_symbol_id),
                     symbol_id=self.place_symbol_id,
@@ -1675,6 +1825,9 @@ class SchematicScene(QGraphicsScene):
                 return
 
             if self.mode == "wire":
+                pin_pt = self._hit_pin(pos)
+                gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
+                self._last_cursor_pt = gpt
                 if self.wire_start is None:
                     self.wire_start = gpt
                     self._update_wire_preview(gpt)
@@ -1684,88 +1837,238 @@ class SchematicScene(QGraphicsScene):
                 event.accept()
                 return
 
-            # Select mode: predictable selection & dragging (never hijacked into wire mode).
-            super().mousePressEvent(event)
-            self._drag_starts = {
-                it.comp.id: it.comp.position
-                for it in self.selectedItems()
-                if isinstance(it, ComponentItem)
-            }
-            self._wire_drag_starts = {
-                it.wire.id: (it.wire.start, it.wire.end)
-                for it in self.selectedItems()
-                if isinstance(it, WireItem)
-            }
+            # Select mode: predictable selection & scene-driven grid-snapped dragging.
+            transform = self.views()[0].transform() if self.views() else QTransform()
+            hit = self.itemAt(pos, transform)
+            used_near_wire = False
+            if hit is None:
+                near_wire = self._pick_wire_near(pos, transform.m11())
+                if near_wire is not None:
+                    used_near_wire = True
+                    mods = event.modifiers()
+                    if mods & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier):
+                        near_wire.setSelected(not near_wire.isSelected())
+                    elif not near_wire.isSelected():
+                        self.clearSelection()
+                        near_wire.setSelected(True)
+                    hit = near_wire
+            was_selected = isinstance(hit, (ComponentItem, WireItem)) and hit.isSelected()
+            if not used_near_wire:
+                super().mousePressEvent(event)
+            else:
+                event.accept()
+            toggling_off = was_selected and bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            if isinstance(hit, (ComponentItem, WireItem)) and hit.isSelected() and not toggling_off:
+                self._drag_starts = {
+                    it.comp.id: it.comp.position
+                    for it in self.selectedItems()
+                    if isinstance(it, ComponentItem)
+                }
+                self._wire_drag_starts = {
+                    it.wire.id: (it.wire.start, it.wire.end)
+                    for it in self.selectedItems()
+                    if isinstance(it, WireItem)
+                }
+                self._drag_press_pos = (pos.x(), pos.y())
+                self._last_drag_delta = (0, 0)
+                self._active_wire_lines = {}
+                self._saved_junctions = list(self._junctions)
+                self._set_view_cursor(Qt.CursorShape.ClosedHandCursor)
+            else:
+                self._reset_drag_state()
             return
 
         super().mousePressEvent(event)
 
+    def _constrain_drag_delta(self, dx: int, dy: int) -> tuple[int, int]:
+        if self._drag_starts or len(self._wire_drag_starts) != 1:
+            return dx, dy
+        wid, (a, b) = next(iter(self._wire_drag_starts.items()))
+        if not (_wire_is_h(a, b) or _wire_is_v(a, b)):
+            return dx, dy
+        attached = any(
+            c.pin_world_pos(p) in (a, b)
+            for c in self.doc.components
+            for p in self.doc.effective_pins(c)
+        ) or any(
+            ow.id != wid and (
+                point_on_segment(a, ow.start, ow.end) or point_on_segment(b, ow.start, ow.end)
+            )
+            for ow in self.doc.wires
+        )
+        if not attached:
+            return dx, dy
+        return (0, dy) if _wire_is_h(a, b) else (dx, 0)
+
+    def _apply_drag_preview(self, dx: int, dy: int) -> None:
+        for cid, old_pos in self._drag_starts.items():
+            it = self._comp_items.get(cid)
+            if it is not None:
+                it.setPos(old_pos[0] + dx, old_pos[1] + dy)
+        for wid in self._wire_drag_starts:
+            it = self._wire_items.get(wid)
+            if it is not None:
+                it.setPos(dx, dy)
+
+        comp_deltas = {cid: (dx, dy) for cid in self._drag_starts} if (dx or dy) else {}
+        wire_deltas = {wid: (dx, dy) for wid in self._wire_drag_starts} if (dx or dy) else {}
+        updates, stubs = compute_connected_wire_updates(self.doc, comp_deltas, wire_deltas)
+
+        new_wire_lines: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+        for wid, (ns, ne) in updates.items():
+            if wid in self._wire_drag_starts:
+                continue
+            new_wire_lines[wid] = (ns, ne)
+            if self._active_wire_lines.get(wid) != (ns, ne):
+                it = self._wire_items.get(wid)
+                if it is not None:
+                    it.setLine(QLineF(ns[0], ns[1], ne[0], ne[1]))
+        wire_by_id = {w.id: w for w in self.doc.wires}
+        for wid in self._active_wire_lines:
+            if wid not in new_wire_lines and wid not in self._wire_drag_starts:
+                it = self._wire_items.get(wid)
+                w = wire_by_id.get(wid)
+                if it is not None and w is not None:
+                    it.setLine(QLineF(w.start[0], w.start[1], w.end[0], w.end[1]))
+        self._active_wire_lines = new_wire_lines
+
+        if stubs:
+            path = QPainterPath()
+            for a, b in stubs:
+                path.moveTo(a[0], a[1])
+                path.lineTo(b[0], b[1])
+            self._stub_preview.setPath(path)
+            if self._stub_preview.scene() is not self:
+                self.addItem(self._stub_preview)
+        else:
+            self._clear_stub_preview()
+
+        if dx or dy:
+            segs = [
+                (ns, ne)
+                for w in self.doc.wires
+                for ns, ne in (updates.get(w.id, (w.start, w.end)),)
+                if ns != ne
+            ]
+            segs.extend(stubs)
+            pin_pts = [
+                (wx + comp_deltas.get(c.id, (0, 0))[0], wy + comp_deltas.get(c.id, (0, 0))[1])
+                for c in self.doc.components
+                for p in self.doc.effective_pins(c)
+                for wx, wy in (c.pin_world_pos(p),)
+            ]
+            self._junctions = _junction_points_from(segs, pin_pts)
+        elif self._saved_junctions is not None:
+            self._junctions = self._saved_junctions
+        self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.scenePos()
-        pin_pt = self._hit_pin(pos)
-        gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
-        self._last_cursor_pt = gpt
-        if self.mode == "wire" and self.wire_start is not None:
-            self._update_wire_preview(gpt)
-            event.accept()
-            return
-        if self.mode == "place":
-            self._update_place_preview(gpt)
+        if self.mode in ("wire", "place"):
+            pin_pt = self._hit_pin(pos)
+            gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
+            self._last_cursor_pt = gpt
+            if self.mode == "wire" and self.wire_start is not None:
+                self._update_wire_preview(gpt)
+                event.accept()
+                return
+            if self.mode == "place":
+                self._update_place_preview(gpt)
+                event.accept()
+                return
+        if self._drag_press_pos is not None and (self._drag_starts or self._wire_drag_starts):
+            dx, dy = snap_pt(pos.x() - self._drag_press_pos[0], pos.y() - self._drag_press_pos[1])
+            dx, dy = self._constrain_drag_delta(dx, dy)
+            if (dx, dy) != self._last_drag_delta:
+                self._last_drag_delta = (dx, dy)
+                self._apply_drag_preview(dx, dy)
             event.accept()
             return
         super().mouseMoveEvent(event)
-        if self._drag_starts or self._wire_drag_starts:
-            comp_deltas, wire_deltas = self._current_drag_deltas()
-            updates, stubs = compute_connected_wire_updates(self.doc, comp_deltas, wire_deltas)
-            for w in self.doc.wires:
-                if w.id in self._wire_drag_starts:
-                    continue
-                it = self._wire_items.get(w.id)
-                if it is None:
-                    continue
-                ns, ne = updates.get(w.id, (w.start, w.end))
-                it.setLine(QLineF(ns[0], ns[1], ne[0], ne[1]))
-            if stubs:
-                path = QPainterPath()
-                for a, b in stubs:
-                    path.moveTo(a[0], a[1])
-                    path.lineTo(b[0], b[1])
-                self._stub_preview.setPath(path)
-                if self._stub_preview.scene() is not self:
-                    self.addItem(self._stub_preview)
-            else:
-                self._clear_stub_preview()
+        if self.mode == "select" and event.buttons() == Qt.MouseButton.NoButton:
+            transform = self.views()[0].transform() if self.views() else QTransform()
+            hit = self.itemAt(pos, transform)
+            if hit is None:
+                hit = self._pick_wire_near(pos, transform.m11())
+            self._set_view_cursor(
+                Qt.CursorShape.OpenHandCursor
+                if isinstance(hit, (ComponentItem, WireItem))
+                else Qt.CursorShape.ArrowCursor
+            )
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         super().mouseReleaseEvent(event)
         if event.button() == Qt.MouseButton.LeftButton and (self._drag_starts or self._wire_drag_starts):
-            comp_deltas, wire_deltas = self._current_drag_deltas()
+            dx, dy = self._last_drag_delta or (0, 0)
+            comp_deltas = {cid: (dx, dy) for cid in self._drag_starts} if (dx or dy) else {}
+            wire_deltas = {wid: (dx, dy) for wid in self._wire_drag_starts} if (dx or dy) else {}
             moves = [
                 (cid, self._drag_starts[cid], (self._drag_starts[cid][0] + dx, self._drag_starts[cid][1] + dy))
-                for cid, (dx, dy) in comp_deltas.items()
+                for cid in comp_deltas
             ]
             updates, stubs = compute_connected_wire_updates(self.doc, comp_deltas, wire_deltas)
             self._clear_stub_preview()
-            self._drag_starts.clear()
-            self._wire_drag_starts.clear()
+            self._reset_drag_state()
+            if self.mode == "select":
+                transform = self.views()[0].transform() if self.views() else QTransform()
+                hit = self.itemAt(event.scenePos(), transform)
+                if hit is None:
+                    hit = self._pick_wire_near(event.scenePos(), transform.m11())
+                self._set_view_cursor(
+                    Qt.CursorShape.OpenHandCursor
+                    if isinstance(hit, (ComponentItem, WireItem))
+                    else Qt.CursorShape.ArrowCursor
+                )
+            if not (moves or updates or stubs):
+                return
             wire_by_id = {w.id: w for w in self.doc.wires}
             wire_updates = [
                 (wid, wire_by_id[wid].start, wire_by_id[wid].end, ns, ne)
                 for wid, (ns, ne) in updates.items()
             ]
+            removed_wires = [
+                (i, w)
+                for i, w in enumerate(self.doc.wires)
+                if w.id in updates and updates[w.id][0] == updates[w.id][1] and not w.label
+            ]
+            removed_ids = {w.id for _, w in removed_wires}
+            seen_final: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+            for i, w in enumerate(self.doc.wires):
+                if w.id in removed_ids:
+                    continue
+                ns, ne = updates.get(w.id, (w.start, w.end))
+                if ns == ne:
+                    continue
+                key = (min(ns, ne), max(ns, ne))
+                if key in seen_final and not w.label:
+                    removed_wires.append((i, w))
+                    removed_ids.add(w.id)
+                else:
+                    seen_final.add(key)
+            removed_wires.sort(key=lambda pair: pair[0])
+            existing_segs = set(seen_final)
             added_wires: list[WireDef] = []
             if stubs:
                 used = {w.id for w in self.doc.wires}
                 idx = 1
                 for a, b in stubs:
+                    key = (min(a, b), max(a, b))
+                    if a == b or key in existing_segs:
+                        continue
+                    existing_segs.add(key)
                     while f"w{idx}" in used:
                         idx += 1
                     used.add(f"w{idx}")
                     added_wires.append(WireDef(f"w{idx}", a, b))
-            if moves or wire_updates or added_wires:
+            if moves or wire_updates or added_wires or removed_wires:
                 self.undo_stack.push(
                     MoveComponentsCommand(
-                        self.doc, moves, self.rebuild, wire_updates=wire_updates, added_wires=added_wires
+                        self.doc,
+                        moves,
+                        self.rebuild,
+                        wire_updates=wire_updates,
+                        added_wires=added_wires,
+                        removed_wires=removed_wires,
                     )
                 )
 
@@ -1929,19 +2232,25 @@ class SchematicView(QGraphicsView):
 def _hint_for_error(text: str) -> str:
     low = text.lower()
     if "timestep too small" in low:
-        return "Try Retry: Gear, relax reltol, or add series resistance."
+        return "The circuit changed too fast for the solver. Try switching Solver to 'High Stability (Gear)' and click Retry Sim, or add a small resistor in series with switches/capacitors."
     if "singular matrix" in low:
-        return "Check for floating nodes, missing GND (0), or shorted voltage sources."
+        return "Part of the circuit isn't grounded or two voltage sources fight each other. Check for missing Ground (GND), unconnected pins, or shorted supplies."
     if "no convergence" in low or "gmin stepping" in low or "source stepping" in low:
-        return "Try Retry: Gmin Step or verify initial conditions."
+        return "The solver couldn't find a starting voltage. Switch Solver to 'Convergence Assist (Gmin)' and click Retry Sim."
     if "unable to find definition of model" in low or "unknown model" in low:
-        return "Verify the component's .model card matches its model name."
+        return "The selected part model name wasn't found. Try a standard name like 1N4148, 2N2222, or 2N7000."
     if "floating pin" in low or "floating_pin" in low:
-        return "Connect the highlighted pin to a wire or net."
+        return "A component pin isn't wired to anything. Connect the highlighted pin with the Wire tool (W)."
     if "missing_ground" in low or "missing a ground" in low:
-        return "Place a GND symbol on the reference node."
+        return "Every circuit needs a 0 V reference. Place a GND symbol from the Parts list and wire it to your negative rail."
     if "short_circuit" in low:
-        return "Remove the shorted voltage source or conflicting driver."
+        return "Two outputs or a voltage source are shorted together. Remove the extra wire or add a series resistor."
+    if "verilator" in low and ("not found" in low or "error" in low):
+        return "Check that Verilator is installed and fix any syntax error shown in the Verilog file."
+    if "syntax error" in low or "%error" in low:
+        return "There is a syntax mistake in your Verilog file. Click 'Edit' on the Verilog block to fix it."
+    if "port" in low and ("mismatch" in low or "not found" in low):
+        return "The schematic pins don't match the Verilog module ports. Select the Verilog block and click 'Sync Pins from Verilog'."
     return ""
 
 
@@ -2029,17 +2338,170 @@ def parse_console_diagnostics(output_text: str, doc: Optional[SchematicDoc] = No
 
 
 # ---------------------------------------------------------------------------
-# Dialogs
+# Dialogs, Verilog Window & Multi-Tab State
 # ---------------------------------------------------------------------------
+
+def starter_doc_for_template(template_name: str) -> SchematicDoc:
+    if "Mixed-Signal" in template_name or "Clock" in template_name:
+        return make_mixed_signal_example()
+    if "Blank" in template_name or "Empty" in template_name:
+        return SchematicDoc(title="Main Schematic")
+    return make_rc_example()
+
+
+def parse_verilog_ports(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Parse module name and ANSI input/output/inout ports from Verilog/SystemVerilog."""
+    cleaned = re.sub(r"//.*", "", text)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    m = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:#\s*\([^;]*?\)\s*)?\((.*?)\)\s*;", cleaned, flags=re.DOTALL)
+    if not m:
+        nm = re.search(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)", cleaned)
+        return (nm.group(1) if nm else ""), []
+    mod_name = m.group(1)
+    ports: list[tuple[str, str]] = []
+    cur_dir = "input"
+    for raw_item in m.group(2).split(","):
+        tok = raw_item.strip()
+        if not tok:
+            continue
+        tok = re.sub(r"=.*$", "", tok).strip()
+        dm = re.match(r"^(input|output|inout)\b", tok)
+        if dm:
+            cur_dir = dm.group(1)
+        ident_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", tok)
+        if ident_m:
+            ports.append((cur_dir, ident_m.group(1)))
+    return mod_name, ports
+
+
+class _VerilogHighlighter(QSyntaxHighlighter):
+    """Lightweight syntax highlighter for Verilog / SystemVerilog editor windows."""
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
+        self._rules: list[tuple[re.Pattern[str], QTextCharFormat]] = []
+
+        def fmt(color: str, bold: bool = False) -> QTextCharFormat:
+            f = QTextCharFormat()
+            f.setForeground(QColor(color))
+            if bold:
+                f.setFontWeight(QFont.Weight.Bold)
+            return f
+
+        kw = r"\b(?:module|endmodule|input|output|inout|logic|wire|reg|always_ff|always_comb|always|begin|end|if|else|case|endcase|assign|parameter|localparam|posedge|negedge|default|for|integer)\b"
+        self._rules.append((re.compile(kw), fmt("#4cc9f0", True)))
+        self._rules.append((re.compile(r"\b\d+'[bBhHdDoO][0-9a-fA-F_xXzZ]+\b|\b\d+\b"), fmt("#ffd166")))
+        self._rules.append((re.compile(r"//.*"), fmt("#6f829c")))
+
+    def highlightBlock(self, text: str) -> None:  # noqa: N802
+        for regex, fmt in self._rules:
+            for m in regex.finditer(text):
+                self.setFormat(m.start(), m.end() - m.start(), fmt)
+
+
+class VerilogEditorWindow(QMainWindow):
+    """Non-modal Verilog/SystemVerilog code editor with live port preview."""
+
+    file_saved = pyqtSignal(Path)
+
+    def __init__(self, path: Path, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.path = path.resolve()
+        self.setWindowTitle(f"MixSim HDL Editor — {self.path.name}")
+        if _APP_ICON.exists():
+            self.setWindowIcon(QIcon(str(_APP_ICON)))
+        set_window_app_id(
+            self,
+            "mixsim.hdl",
+            _APP_ICON if _APP_ICON.exists() else None,
+            "MixSim HDL Editor",
+        )
+        self.resize(740, 520)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        tb = QToolBar("HDL")
+        tb.setMovable(False)
+        save_act = QAction("Save", self)
+        save_act.setShortcut("Ctrl+S")
+        save_act.triggered.connect(self.save_file)
+        tmpl_act = QAction("Insert Template", self)
+        tmpl_act.triggered.connect(self._insert_template)
+        tb.addActions([save_act, tmpl_act])
+        self.addToolBar(tb)
+
+        wrap = QWidget()
+        lay = QVBoxLayout(wrap)
+        self.editor = QPlainTextEdit()
+        self.editor.setFont(QFont("Consolas", 10))
+        self.editor.setPlainText(self.path.read_text(encoding="utf-8") if self.path.is_file() else "")
+        self._highlighter = _VerilogHighlighter(self.editor.document())
+        self.editor.textChanged.connect(self._update_port_summary)
+        lay.addWidget(self.editor, stretch=1)
+
+        self.port_lbl = QLabel("")
+        self.port_lbl.setStyleSheet("color: #9fb0c7; padding: 2px 4px;")
+        lay.addWidget(self.port_lbl)
+        self.setCentralWidget(wrap)
+        self.setStatusBar(QStatusBar())
+        self._update_port_summary()
+
+    def _update_port_summary(self) -> None:
+        mod_name, ports = parse_verilog_ports(self.editor.toPlainText())
+        if not mod_name:
+            self.port_lbl.setText("Tip: define a module like `module my_block(input logic clk, output logic q);`")
+            return
+        ins = [n for d, n in ports if d == "input"]
+        outs = [n for d, n in ports if d in ("output", "inout")]
+        self.port_lbl.setText(
+            f"Module: {mod_name}   |   Inputs: {', '.join(ins) or 'none'}   |   Outputs: {', '.join(outs) or 'none'}"
+        )
+
+    def _insert_template(self) -> None:
+        stem = re.sub(r"[^A-Za-z0-9_]", "_", self.path.stem) or "my_block"
+        if stem[0].isdigit():
+            stem = "mod_" + stem
+        self.editor.setPlainText(
+            f"module {stem}(\n"
+            f"    input logic clk,\n"
+            f"    output logic q\n"
+            f");\n"
+            f"    always_ff @(posedge clk) q <= ~q;\n"
+            f"endmodule\n"
+        )
+
+    def save_file(self) -> bool:
+        try:
+            self.path.write_text(self.editor.toPlainText(), encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Error", str(exc))
+            return False
+        self.statusBar().showMessage(f"Saved {self.path.name}")
+        self.file_saved.emit(self.path)
+        return True
+
+
+@dataclass
+class SchematicTab:
+    doc: SchematicDoc
+    path: Optional[Path]
+    undo_stack: QUndoStack
+    scene: SchematicScene
+    view: SchematicView
+    error_comp_ids: set[str] = field(default_factory=set)
+
 
 class _NewWorkspaceDialog(QDialog):
     def __init__(self, default_parent: Path, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("New Workspace")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(440)
         lay = QVBoxLayout(self)
-        form = QFormLayout()
+        intro = QLabel("A workspace keeps all your schematics, Verilog modules, and simulation waveforms together.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #9fb0c7;")
+        lay.addWidget(intro)
 
+        form = QFormLayout()
         self.name_edit = QLineEdit("my_project")
         self.dir_edit = QLineEdit(str(default_parent))
         browse_btn = QPushButton("...")
@@ -2050,11 +2512,11 @@ class _NewWorkspaceDialog(QDialog):
         drow.addWidget(browse_btn)
 
         self.template_combo = QComboBox()
-        self.template_combo.addItems(["RC Step Response", "Mixed-Signal Clock + RC", "Empty Schematic"])
+        self.template_combo.addItems(["RC Low-Pass Filter", "Mixed-Signal Clock + RC", "Blank Schematic"])
 
         form.addRow("Workspace Name", self.name_edit)
-        form.addRow("Location", drow)
-        form.addRow("Starter Schematic", self.template_combo)
+        form.addRow("Folder Location", drow)
+        form.addRow("First Schematic", self.template_combo)
         lay.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -2073,31 +2535,118 @@ class _NewWorkspaceDialog(QDialog):
         return Path(self.dir_edit.text().strip()), self.name_edit.text().strip(), self.template_combo.currentText()
 
 
-class _TextFileDialog(QDialog):
-    """Minimal editor for Verilog (.v / .sv) files inside a workspace."""
-
-    def __init__(self, path: Path, parent=None) -> None:
+class _NewSchematicDialog(QDialog):
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.path = path
-        self.setWindowTitle(path.name)
-        self.resize(620, 440)
+        self.setWindowTitle("New Schematic")
+        self.setMinimumWidth(360)
         lay = QVBoxLayout(self)
-        self.editor = QPlainTextEdit()
-        self.editor.setFont(QFont("Consolas", 10))
-        self.editor.setPlainText(path.read_text(encoding="utf-8"))
-        lay.addWidget(self.editor)
+        form = QFormLayout()
+        self.name_edit = QLineEdit("sheet2")
+        self.template_combo = QComboBox()
+        self.template_combo.addItems(["Blank Schematic", "RC Low-Pass Filter", "Mixed-Signal Clock + RC"])
+        form.addRow("Schematic Name", self.name_edit)
+        form.addRow("Template", self.template_combo)
+        lay.addLayout(form)
         buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.accepted.connect(self._save_and_close)
+        buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
 
-    def _save_and_close(self) -> None:
+    def values(self) -> tuple[str, str]:
+        return self.name_edit.text().strip(), self.template_combo.currentText()
+
+
+class _WelcomeDialog(QDialog):
+    """Workspace-first startup prompt when Schematic Editor launches without a workspace path."""
+
+    def __init__(self, settings: QSettings, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("MixSim — Open or Create Workspace")
+        self.setMinimumSize(560, 380)
+        self.setStyleSheet(DARK_STYLESHEET)
+        self.settings = settings
+        self.chosen_workspace: Optional[Workspace] = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+
+        hdr = QLabel("Welcome to MixSim")
+        hdr.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
+        hdr.setStyleSheet("color: #4cc9f0;")
+        sub = QLabel("Start by creating a workspace or opening an existing one. You can add multiple schematics inside each workspace.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #9fb0c7;")
+        lay.addWidget(hdr)
+        lay.addWidget(sub)
+
+        btns = QHBoxLayout()
+        new_btn = QPushButton("Create New Workspace…")
+        new_btn.setMinimumHeight(34)
+        new_btn.clicked.connect(self._create_ws)
+        open_btn = QPushButton("Open Existing Workspace…")
+        open_btn.setMinimumHeight(34)
+        open_btn.clicked.connect(self._open_ws)
+        btns.addWidget(new_btn)
+        btns.addWidget(open_btn)
+        lay.addLayout(btns)
+
+        lay.addWidget(QLabel("Recent Workspaces:"))
+        self.rec_list = QListWidget()
+        raw = self.settings.value("recent_workspaces", [])
+        if isinstance(raw, str):
+            raw = [raw] if raw else []
+        for p_str in [p for p in raw if Path(p).is_dir()][:MAX_RECENT_WORKSPACES]:
+            it = QListWidgetItem(f"{Path(p_str).name}\n{p_str}")
+            it.setData(Qt.ItemDataRole.UserRole, p_str)
+            self.rec_list.addItem(it)
+        self.rec_list.itemDoubleClicked.connect(self._open_recent)
+        lay.addWidget(self.rec_list, stretch=1)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        cancel_btn = QPushButton("Exit")
+        cancel_btn.clicked.connect(self.reject)
+        close_row.addWidget(cancel_btn)
+        lay.addLayout(close_row)
+
+    def _create_ws(self) -> None:
+        default_parent = Path(str(self.settings.value("last_ws_parent", str(Path.home() / "MixSimWorkspaces"))))
+        dlg = _NewWorkspaceDialog(default_parent, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        parent_dir, name, template = dlg.values()
         try:
-            self.path.write_text(self.editor.toPlainText(), encoding="utf-8")
+            ws = create_workspace(parent_dir, name, starter_doc_for_template(template).to_json_string())
         except Exception as exc:
-            QMessageBox.critical(self, "Save Error", str(exc))
+            QMessageBox.critical(self, "Workspace Error", str(exc))
+            return
+        self.settings.setValue("last_ws_parent", str(parent_dir))
+        self.chosen_workspace = ws
+        self.accept()
+
+    def _open_ws(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Open MixSim Workspace Folder")
+        if not folder:
+            return
+        p = Path(folder)
+        try:
+            ws = open_workspace(p) if (p / WORKSPACE_FILE).is_file() else init_workspace(p)
+        except Exception as exc:
+            QMessageBox.critical(self, "Workspace Error", str(exc))
+            return
+        self.chosen_workspace = ws
+        self.accept()
+
+    def _open_recent(self, item: QListWidgetItem) -> None:
+        p = Path(str(item.data(Qt.ItemDataRole.UserRole)))
+        try:
+            self.chosen_workspace = open_workspace(p) if (p / WORKSPACE_FILE).is_file() else init_workspace(p)
+        except Exception as exc:
+            QMessageBox.critical(self, "Workspace Error", str(exc))
             return
         self.accept()
 
@@ -2107,38 +2656,53 @@ class _TextFileDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 class SchematicEditorWindow(QMainWindow):
-    def __init__(self, initial_path: Optional[str | Path] = None) -> None:
+    file_saved = pyqtSignal(Path)
+    simulation_finished = pyqtSignal(Path)
+
+    def __init__(
+        self,
+        initial_path: Optional[str | Path] = None,
+        workspace: Optional[Workspace] = None,
+    ) -> None:
         super().__init__()
         if _APP_ICON.exists():
             self.setWindowIcon(QIcon(str(_APP_ICON)))
-        self.resize(1320, 820)
+        set_window_app_id(
+            self,
+            "mixsim.schematic",
+            _APP_ICON if _APP_ICON.exists() else None,
+            "MixSim Schematic Editor",
+        )
+        self.resize(1340, 840)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.settings = QSettings("MixSim", "SchematicEditor")
-        self.workspace: Optional[Workspace] = None
-        self.doc = make_rc_example()
-        self.current_path: Optional[Path] = None
-        self.undo_stack = QUndoStack(self)
+        self.workspace: Optional[Workspace] = workspace
+        self.undo_group = QUndoGroup(self)
+        self._tabs: list[SchematicTab] = []
         self._proc: Optional[QProcess] = None
         self._sim_tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._sim_out_bin: Optional[Path] = None
         self._waveform_win = None
+        self._extra_wf_wins: list[QMainWindow] = []
+        self._child_windows: list[QMainWindow] = []
+        self._verilog_wins: dict[Path, VerilogEditorWindow] = {}
+        self._hub_win = None
         self._inspected_comp_id: Optional[str] = None
         self._inspected_wire_id: Optional[str] = None
 
-        self.scene = SchematicScene(self.doc, self.undo_stack, self)
-        self.view = SchematicView(self.scene)
-        self.setCentralWidget(self.view)
+        self.sch_tabs = QTabWidget()
+        self.sch_tabs.setTabsClosable(True)
+        self.sch_tabs.setMovable(False)
+        self.sch_tabs.setDocumentMode(True)
+        self.sch_tabs.currentChanged.connect(self._on_tab_changed)
+        self.sch_tabs.tabCloseRequested.connect(self._close_tab_at)
+        self.sch_tabs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sch_tabs.tabBar().customContextMenuRequested.connect(self._on_tab_context_menu)
+        self.setCentralWidget(self.sch_tabs)
 
         self._build_actions_and_menus()
         self._build_docks()
-
-        self.undo_stack.cleanChanged.connect(lambda _: self._update_title())
-        self.scene.selectionChanged.connect(self._refresh_inspector)
-        self.scene.selection_changed_info.connect(self._refresh_inspector)
-        self.scene.status_hint.connect(lambda s: self.statusBar().showMessage(s))
-        self.scene.mode_changed.connect(self._on_mode_changed)
-        self.scene.double_clicked_item.connect(self._on_double_click)
 
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Ready — press F7 to simulate")
@@ -2149,32 +2713,193 @@ class SchematicEditorWindow(QMainWindow):
             if p.is_dir() or p.name == WORKSPACE_FILE:
                 self.open_workspace_path(p)
             else:
-                self.load_file(p)
+                self.load_file(p, check_dirty=False)
+                if self.workspace is not None:
+                    self._refresh_project_tree()
         else:
+            self._open_tab(make_rc_example(), None, fit=True)
+
+    # ---- Active tab properties (preserve single-sheet API compatibility) ----
+
+    def _active_tab(self) -> Optional[SchematicTab]:
+        if sip.isdeleted(self) or sip.isdeleted(self.sch_tabs):
+            return None
+        idx = self.sch_tabs.currentIndex()
+        if 0 <= idx < len(self._tabs):
+            return self._tabs[idx]
+        return self._tabs[0] if self._tabs else None
+
+    @property
+    def doc(self) -> SchematicDoc:
+        tab = self._active_tab()
+        assert tab is not None
+        return tab.doc
+
+    @doc.setter
+    def doc(self, value: SchematicDoc) -> None:
+        tab = self._active_tab()
+        if tab is not None:
+            tab.doc = value
+            tab.scene.doc = value
+
+    @property
+    def current_path(self) -> Optional[Path]:
+        tab = self._active_tab()
+        return tab.path if tab is not None else None
+
+    @current_path.setter
+    def current_path(self, value: Optional[Path]) -> None:
+        tab = self._active_tab()
+        if tab is not None:
+            tab.path = value
+            self._update_tab_label(tab)
+
+    @property
+    def undo_stack(self) -> QUndoStack:
+        tab = self._active_tab()
+        assert tab is not None
+        return tab.undo_stack
+
+    @property
+    def scene(self) -> SchematicScene:
+        tab = self._active_tab()
+        assert tab is not None
+        return tab.scene
+
+    @property
+    def view(self) -> SchematicView:
+        tab = self._active_tab()
+        assert tab is not None
+        return tab.view
+
+    # ---- Tab Management ----
+
+    def _tab_display_name(self, tab: SchematicTab) -> str:
+        name = tab.path.name if tab.path else (tab.doc.title or "Untitled")
+        dirty = not sip.isdeleted(tab.undo_stack) and not tab.undo_stack.isClean()
+        return f"{name}*" if dirty else name
+
+    def _update_tab_label(self, tab: SchematicTab) -> None:
+        if sip.isdeleted(self) or sip.isdeleted(self.sch_tabs):
+            return
+        idx = self.sch_tabs.indexOf(tab.view)
+        if idx >= 0:
+            self.sch_tabs.setTabText(idx, self._tab_display_name(tab))
+            if tab.path:
+                self.sch_tabs.setTabToolTip(idx, str(tab.path))
+
+    def _open_tab(
+        self,
+        doc: SchematicDoc,
+        path: Optional[Path],
+        fit: bool = True,
+        make_active: bool = True,
+    ) -> SchematicTab:
+        stack = QUndoStack(self)
+        self.undo_group.addStack(stack)
+        scene = SchematicScene(doc, stack, self)
+        view = SchematicView(scene)
+        tab = SchematicTab(doc=doc, path=path, undo_stack=stack, scene=scene, view=view)
+        self._tabs.append(tab)
+
+        stack.cleanChanged.connect(lambda _c, t=tab: (self._update_tab_label(t), self._update_title()))
+        scene.selectionChanged.connect(lambda t=tab: self._refresh_inspector() if t is self._active_tab() else None)
+        scene.selection_changed_info.connect(lambda t=tab: self._refresh_inspector() if t is self._active_tab() else None)
+        scene.status_hint.connect(lambda s, t=tab: self.statusBar().showMessage(s) if t is self._active_tab() else None)
+        scene.mode_changed.connect(lambda m, sid, t=tab: self._on_mode_changed(m, sid) if t is self._active_tab() else None)
+        scene.double_clicked_item.connect(lambda item, t=tab: self._on_double_click(item) if t is self._active_tab() else None)
+
+        idx = self.sch_tabs.addTab(view, self._tab_display_name(tab))
+        if path:
+            self.sch_tabs.setTabToolTip(idx, str(path))
+        if make_active:
+            self.sch_tabs.setCurrentIndex(idx)
+            self.undo_group.setActiveStack(stack)
             self._update_title()
             self._refresh_inspector()
-            self.view.fit_all()
+        if fit:
+            view.fit_all()
+        self._persist_open_tabs()
+        return tab
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._tabs):
+            return
+        tab = self._tabs[idx]
+        if not sip.isdeleted(tab.undo_stack):
+            self.undo_group.setActiveStack(tab.undo_stack)
+        self._on_mode_changed(tab.scene.mode, tab.scene.place_symbol_id or "")
+        self._update_title()
+        self._refresh_inspector()
+        if self.workspace and tab.path is not None:
+            self.workspace.set_active_schematic(tab.path)
+            self._refresh_project_tree()
+
+    def _persist_open_tabs(self) -> None:
+        if not self.workspace:
+            return
+        paths = [t.path for t in self._tabs if t.path is not None]
+        if paths:
+            self.workspace.set_open_schematics(paths)
+
+    def _close_tab_at(self, idx: int) -> None:
+        if idx < 0 or idx >= len(self._tabs):
+            return
+        tab = self._tabs[idx]
+        if not self._confirm_discard_tab(tab):
+            return
+        self.sch_tabs.removeTab(idx)
+        self._tabs.pop(idx)
+        if not sip.isdeleted(tab.undo_stack):
+            self.undo_group.removeStack(tab.undo_stack)
+        tab.view.deleteLater()
+        if not self._tabs:
+            self._open_tab(SchematicDoc(title="Untitled Schematic"), None, fit=True)
+        self._persist_open_tabs()
+        self._refresh_project_tree()
+        self._update_title()
+
+    def _on_tab_context_menu(self, pos) -> None:
+        idx = self.sch_tabs.tabBar().tabAt(pos)
+        if idx < 0 or idx >= len(self._tabs):
+            return
+        tab = self._tabs[idx]
+        menu = QMenu(self)
+        if tab.path is not None:
+            menu.addAction("Open in New Window", lambda p=tab.path: self._open_schematic_in_new_window(p))
+        menu.addAction("Save", lambda t=tab: self._save_tab(t))
+        menu.addSeparator()
+        menu.addAction("Close Tab", lambda i=idx: self._close_tab_at(i))
+        menu.exec(self.sch_tabs.tabBar().mapToGlobal(pos))
+
+    def _open_schematic_in_new_window(self, path: Path) -> None:
+        win = SchematicEditorWindow(path, workspace=self.workspace)
+        self._child_windows.append(win)
+        win.show()
+        win.raise_()
 
     # ---- Title & dirty state ----
 
     def _update_title(self) -> None:
-        if sip.isdeleted(self) or sip.isdeleted(self.undo_stack):
+        tab = self._active_tab()
+        if tab is None or sip.isdeleted(self) or sip.isdeleted(tab.undo_stack):
             return
         parts = ["MixSim"]
         if self.workspace:
             parts.append(f"[{self.workspace.name}]")
-        name = self.current_path.name if self.current_path else self.doc.title
-        mark = "*" if not self.undo_stack.isClean() else ""
+        name = tab.path.name if tab.path else tab.doc.title
+        mark = "*" if not tab.undo_stack.isClean() else ""
         parts.append(f"{name}{mark}")
         self.setWindowTitle(" — ".join(parts))
 
-    def _confirm_discard(self) -> bool:
-        if sip.isdeleted(self.undo_stack) or self.undo_stack.isClean():
+    def _confirm_discard_tab(self, tab: SchematicTab) -> bool:
+        if sip.isdeleted(tab.undo_stack) or tab.undo_stack.isClean():
             return True
+        name = tab.path.name if tab.path else tab.doc.title
         res = QMessageBox.question(
             self,
             "Unsaved Changes",
-            "Save changes to the current schematic?",
+            f"Save changes to '{name}'?",
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
@@ -2183,11 +2908,21 @@ class SchematicEditorWindow(QMainWindow):
         if res == QMessageBox.StandardButton.Cancel:
             return False
         if res == QMessageBox.StandardButton.Save:
-            return self._save()
+            return self._save_tab(tab)
+        return True
+
+    def _confirm_discard(self) -> bool:
+        tab = self._active_tab()
+        return True if tab is None else self._confirm_discard_tab(tab)
+
+    def _confirm_discard_all(self) -> bool:
+        for tab in list(self._tabs):
+            if not self._confirm_discard_tab(tab):
+                return False
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if not self._confirm_discard():
+        if not self._confirm_discard_all():
             event.ignore()
             return
         self.stop_simulation()
@@ -2196,6 +2931,9 @@ class SchematicEditorWindow(QMainWindow):
     # ---- Menus & Toolbar ----
 
     def _build_actions_and_menus(self) -> None:
+        hub_act = QAction("Project Hub...", self)
+        hub_act.triggered.connect(self._open_project_hub)
+
         new_ws_act = QAction("New Workspace...", self)
         new_ws_act.setShortcut("Ctrl+Shift+N")
         new_ws_act.triggered.connect(self._new_workspace_dialog)
@@ -2207,11 +2945,11 @@ class SchematicEditorWindow(QMainWindow):
         close_ws_act = QAction("Close Workspace", self)
         close_ws_act.triggered.connect(self._close_workspace)
 
-        new_act = QAction("New", self)
+        new_act = QAction("New Schematic", self)
         new_act.setShortcut("Ctrl+N")
-        new_act.triggered.connect(self._new_doc)
+        new_act.triggered.connect(self._new_schematic_action)
 
-        open_act = QAction("Open...", self)
+        open_act = QAction("Open Schematic...", self)
         open_act.setShortcut("Ctrl+O")
         open_act.triggered.connect(self._open_dialog)
 
@@ -2219,22 +2957,29 @@ class SchematicEditorWindow(QMainWindow):
         save_act.setShortcut("Ctrl+S")
         save_act.triggered.connect(self._save)
 
+        save_all_act = QAction("Save All", self)
+        save_all_act.setShortcut("Ctrl+Alt+S")
+        save_all_act.triggered.connect(self._save_all)
+
         save_as_act = QAction("Save As...", self)
         save_as_act.setShortcut("Ctrl+Shift+S")
         save_as_act.triggered.connect(self._save_as)
 
-        ex_rc_act = QAction("Load RC Example", self)
+        ex_rc_act = QAction("Example: RC Low-Pass Filter", self)
         ex_rc_act.triggered.connect(self._load_rc_example)
 
-        ex_mix_act = QAction("Load Mixed-Signal Example", self)
+        ex_mix_act = QAction("Example: Digital Clock + RC Filter", self)
         ex_mix_act.triggered.connect(self._load_mixed_example)
+
+        open_wf_act = QAction("Open Waveform Viewer", self)
+        open_wf_act.triggered.connect(self._open_blank_waveform_window)
 
         exit_act = QAction("Exit", self)
         exit_act.triggered.connect(self.close)
 
-        undo_act = self.undo_stack.createUndoAction(self, "Undo")
+        undo_act = self.undo_group.createUndoAction(self, "Undo")
         undo_act.setShortcut("Ctrl+Z")
-        redo_act = self.undo_stack.createRedoAction(self, "Redo")
+        redo_act = self.undo_group.createRedoAction(self, "Redo")
         redo_act.setShortcut("Ctrl+Y")
 
         self.select_act = QAction("Select", self)
@@ -2250,17 +2995,17 @@ class SchematicEditorWindow(QMainWindow):
         rot_act.triggered.connect(lambda: self.scene.rotate_selection_or_preview(90))
 
         mir_act = QAction("Mirror (M)", self)
-        mir_act.triggered.connect(self.scene.mirror_selection_or_preview)
+        mir_act.triggered.connect(lambda: self.scene.mirror_selection_or_preview())
 
         del_act = QAction("Delete", self)
-        del_act.triggered.connect(self.scene.delete_selection)
+        del_act.triggered.connect(lambda: self.scene.delete_selection())
 
         zoom_in_act = QAction("Zoom In", self)
         zoom_in_act.triggered.connect(lambda: self.view.zoom_step(1.2))
         zoom_out_act = QAction("Zoom Out", self)
         zoom_out_act.triggered.connect(lambda: self.view.zoom_step(1.0 / 1.2))
         fit_act = QAction("Fit (F)", self)
-        fit_act.triggered.connect(self.view.fit_all)
+        fit_act.triggered.connect(lambda: self.view.fit_all())
 
         self.sim_act = QAction("Simulate (F7)", self)
         self.sim_act.setShortcut("F7")
@@ -2271,12 +3016,12 @@ class SchematicEditorWindow(QMainWindow):
         self.stop_act.triggered.connect(self.stop_simulation)
 
         fm = self.menuBar().addMenu("&File")
-        fm.addActions([new_ws_act, open_ws_act])
+        fm.addActions([hub_act, new_ws_act, open_ws_act])
         self.recent_menu = fm.addMenu("Recent Workspaces")
         self._rebuild_recent_menu()
         fm.addAction(close_ws_act)
         fm.addSeparator()
-        fm.addActions([new_act, open_act, save_act, save_as_act])
+        fm.addActions([new_act, open_act, save_act, save_all_act, save_as_act])
         fm.addSeparator()
         fm.addActions([ex_rc_act, ex_mix_act])
         fm.addSeparator()
@@ -2290,12 +3035,17 @@ class SchematicEditorWindow(QMainWindow):
         vm = self.menuBar().addMenu("&View")
         vm.addActions([zoom_in_act, zoom_out_act, fit_act])
 
+        self.window_menu = self.menuBar().addMenu("&Window")
+        self.window_menu.addAction("New Schematic Window", lambda: self._open_schematic_in_new_window(self.current_path) if self.current_path else None)
+        self.window_menu.addAction(open_wf_act)
+        self.window_menu.addAction(hub_act)
+
         sm = self.menuBar().addMenu("&Simulate")
         sm.addActions([self.sim_act, self.stop_act])
 
         tb = QToolBar("Main")
         tb.setMovable(False)
-        tb.addActions([new_act, open_act, save_act])
+        tb.addActions([new_act, open_act, save_act, save_all_act])
         tb.addSeparator()
         tb.addActions([undo_act, redo_act])
         tb.addSeparator()
@@ -2303,6 +3053,21 @@ class SchematicEditorWindow(QMainWindow):
         tb.addSeparator()
         tb.addActions([self.sim_act, self.stop_act])
         self.addToolBar(tb)
+
+    def _open_project_hub(self) -> None:
+        from app import MixSimWindow
+
+        if self._hub_win is None:
+            self._hub_win = MixSimWindow()
+        self._hub_win.show()
+        self._hub_win.raise_()
+
+    def _open_blank_waveform_window(self) -> None:
+        from waveform_viewer import WaveformAnalyzerWindow
+
+        win = WaveformAnalyzerWindow()
+        self._extra_wf_wins.append(win)
+        win.show()
 
     def _on_mode_changed(self, mode: str, symbol_id: str) -> None:
         self.select_act.setChecked(mode == "select")
@@ -2374,9 +3139,25 @@ class SchematicEditorWindow(QMainWindow):
         parts_lbl.setStyleSheet("font-weight: bold; color: #9fb0c7;")
         ptl.addWidget(parts_lbl)
         self.sym_list = QListWidget()
-        for sym in self.doc.symbols:
+        part_tips = {
+            "R": "Resistor — limits current (e.g. 1k = 1000 Ω)",
+            "C": "Capacitor — stores charge (e.g. 1u = 1 µF, 10n, 100p)",
+            "L": "Inductor — stores magnetic energy (e.g. 1m = 1 mH)",
+            "V": "Voltage Source — DC, Pulse, or Sine supply",
+            "I": "Current Source — DC, Pulse, or Sine current source",
+            "D": "Diode — one-way semiconductor (e.g. 1N4148)",
+            "Q": "NPN Transistor — general-purpose amplifier/switch (e.g. 2N2222)",
+            "M": "N-MOSFET — voltage-driven switch (e.g. 2N7000)",
+            "S": "Controlled Switch — ideal voltage-controlled switch",
+            "E": "Op-Amp / Voltage Amplifier — differential gain block",
+            "GND": "Ground (0 V reference) — required in every circuit",
+            "CLK": "Digital Clock — square-wave logic clock generator",
+            "VERILOG": "Digital Logic Block — custom Verilog (.v / .sv) circuit",
+        }
+        for sym in builtin_symbols():
             it = QListWidgetItem(f"{sym.id} — {sym.name}")
             it.setData(Qt.ItemDataRole.UserRole, sym.id)
+            it.setToolTip(part_tips.get(sym.id, sym.name))
             self.sym_list.addItem(it)
         self.sym_list.itemClicked.connect(
             lambda item: self.scene.set_mode("place", item.data(Qt.ItemDataRole.UserRole))
@@ -2385,10 +3166,10 @@ class SchematicEditorWindow(QMainWindow):
         left_split.addWidget(parts_widget)
         left_split.setSizes([240, 380])
 
-        left_dock = QDockWidget("Project & Parts", self)
-        left_dock.setWidget(left_split)
-        left_dock.setMinimumWidth(240)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, left_dock)
+        self.left_dock = QDockWidget("Project && Parts", self)
+        self.left_dock.setWidget(left_split)
+        self.left_dock.setMinimumWidth(240)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.left_dock)
 
         # Right dock: Scrollable Property Inspector
         insp = QWidget()
@@ -2405,19 +3186,34 @@ class SchematicEditorWindow(QMainWindow):
         self.c_id_edit = QLineEdit()
         self.c_val_lbl = QLabel("Value")
         self.c_val_edit = QLineEdit()
-        self.c_model_lbl = QLabel("Model")
+        self.c_model_lbl = QLabel("Part Model")
         self.c_model_edit = QLineEdit()
+        self.c_model_edit.setToolTip("Built-in model name, e.g. 1N4148, 2N2222, 2N7000, SW_IDEAL")
         self.c_verilog_lbl = QLabel("Verilog File")
         self.c_verilog_edit = QLineEdit()
         vrow = QWidget()
         vlay = QHBoxLayout(vrow)
         vlay.setContentsMargins(0, 0, 0, 0)
+        vlay.setSpacing(3)
         browse_btn = QPushButton("...")
         browse_btn.setFixedWidth(28)
+        browse_btn.setToolTip("Browse for an existing .v / .sv file")
         browse_btn.clicked.connect(self._browse_verilog)
-        vlay.addWidget(self.c_verilog_edit)
+        edit_v_btn = QPushButton("Edit")
+        edit_v_btn.setToolTip("Open Verilog code in a separate editor window")
+        edit_v_btn.clicked.connect(self._edit_selected_verilog)
+        new_v_btn = QPushButton("New")
+        new_v_btn.setToolTip("Create a new starter Verilog module in this workspace")
+        new_v_btn.clicked.connect(self._new_verilog_for_selected)
+        vlay.addWidget(self.c_verilog_edit, stretch=1)
         vlay.addWidget(browse_btn)
+        vlay.addWidget(edit_v_btn)
+        vlay.addWidget(new_v_btn)
         self.c_verilog_row = vrow
+
+        self.c_sync_pins_btn = QPushButton("Sync Pins from Verilog")
+        self.c_sync_pins_btn.setToolTip("Automatically match this block's schematic pins to the module's input/output ports")
+        self.c_sync_pins_btn.clicked.connect(self._sync_selected_verilog_pins)
 
         # Friendly Voltage/Current source fields
         self.c_src_type_lbl = QLabel("Waveform")
@@ -2477,6 +3273,15 @@ class SchematicEditorWindow(QMainWindow):
         apply_c = QPushButton("Apply")
         apply_c.clicked.connect(self._apply_component)
 
+        self.c_io_adv_btn = QPushButton("▸ Advanced Signal Levels (optional)")
+        self.c_io_adv_btn.setCheckable(True)
+        self.c_io_adv_btn.setStyleSheet("text-align: left; color: #9fb0c7;")
+        self.c_io_adv_box = QWidget()
+        self.c_io_adv_form = QFormLayout(self.c_io_adv_box)
+        self.c_io_adv_form.setContentsMargins(0, 2, 0, 2)
+        self.c_io_adv_box.setVisible(False)
+        self.c_io_adv_btn.toggled.connect(self._toggle_io_adv)
+
         cf.addRow("ID", self.c_id_edit)
         cf.addRow(self.c_val_lbl, self.c_val_edit)
         cf.addRow(self.c_src_type_lbl, self.c_src_type_combo)
@@ -2488,10 +3293,19 @@ class SchematicEditorWindow(QMainWindow):
         cf.addRow(self.c_src_custom_lbl, self.c_src_custom_edit)
         cf.addRow(self.c_model_lbl, self.c_model_edit)
         cf.addRow(self.c_verilog_lbl, self.c_verilog_row)
-        for lbl, ed in self.c_io_rows.values():
-            cf.addRow(lbl, ed)
+        cf.addRow(self.c_sync_pins_btn)
+        cf.addRow(self.c_io_rows["clk_hz"][0], self.c_io_rows["clk_hz"][1])
+        for key, (lbl, ed) in self.c_io_rows.items():
+            if key != "clk_hz":
+                self.c_io_adv_form.addRow(lbl, ed)
+        cf.addRow(self.c_io_adv_btn)
+        cf.addRow(self.c_io_adv_box)
         cf.addRow("Rotation", self.c_rot_combo)
         cf.addRow("", self.c_mirror_chk)
+        unit_hint = QLabel("Units: k=10³, Meg=10⁶, m=10⁻³, u=10⁻⁶, n=10⁻⁹, p=10⁻¹²")
+        unit_hint.setWordWrap(True)
+        unit_hint.setStyleSheet("color: #7c8da6; font-size: 10px;")
+        cf.addRow(unit_hint)
         cf.addRow(apply_c)
         iv.addWidget(self.comp_box)
 
@@ -2510,57 +3324,94 @@ class SchematicEditorWindow(QMainWindow):
         wf.addRow(apply_w)
         iv.addWidget(self.wire_box)
 
-        # Simulation setup form
+        # Simulation setup form (plain-language controls; SPICE details tucked away)
         self.sim_box = QWidget()
         sf = QFormLayout(self.sim_box)
         sf.setContentsMargins(0, 4, 0, 0)
+        sim_tip = QLabel("Configure what to measure, then press F7 to run.")
+        sim_tip.setWordWrap(True)
+        sim_tip.setStyleSheet("color: #8ea0b8; font-size: 11px;")
+        sf.addRow(sim_tip)
+
         self.s_title_edit = QLineEdit()
         self.s_analysis_combo = QComboBox()
-        self.s_analysis_combo.addItems(["tran", "ac", "dc", "op"])
-        self.s_analysis_combo.currentTextChanged.connect(self._update_analysis_fields)
+        for label, key in (
+            ("Time Domain (Transient)", "tran"),
+            ("AC Sweep (Frequency)", "ac"),
+            ("DC Sweep", "dc"),
+            ("DC Operating Point", "op"),
+        ):
+            self.s_analysis_combo.addItem(label, key)
+        self.s_analysis_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.s_analysis_combo.setMinimumContentsLength(10)
+        self.s_analysis_combo.currentIndexChanged.connect(
+            lambda _i: self._update_analysis_fields(self._current_analysis_kind())
+        )
         self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit = QLineEdit(), QLineEdit(), QLineEdit()
+        self.s_tstep_edit.setPlaceholderText("e.g. 5u (5 µs)")
+        self.s_tstop_edit.setPlaceholderText("e.g. 5m (5 ms)")
+        self.s_tmax_edit.setPlaceholderText("0 = automatic")
         self.s_ac_sweep = QComboBox()
-        self.s_ac_sweep.addItems(["dec", "oct", "lin"])
+        for label, key in (("Decade", "dec"), ("Octave", "oct"), ("Linear", "lin")):
+            self.s_ac_sweep.addItem(label, key)
+        self.s_ac_sweep.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.s_ac_sweep.setMinimumContentsLength(8)
         self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop = QLineEdit(), QLineEdit(), QLineEdit()
         self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step = (
             QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
         )
         self.s_vars_tbl = QTableWidget(0, 2)
-        self.s_vars_tbl.setHorizontalHeaderLabels(["VAR", "Value / Expr"])
+        self.s_vars_tbl.setHorizontalHeaderLabels(["Parameter", "Value"])
+        self.s_vars_tbl.verticalHeader().setVisible(False)
         self.s_vars_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.s_vars_tbl.setMinimumWidth(80)
         self.s_vars_tbl.setMaximumHeight(96)
+        self.s_vars_tbl.setToolTip("Reusable values usable inside part values (e.g. Rload = 10k)")
         vbtns = QHBoxLayout()
-        add_v = QPushButton("+ VAR")
+        add_v = QPushButton("+ Parameter")
         add_v.clicked.connect(lambda: self.s_vars_tbl.insertRow(self.s_vars_tbl.rowCount()))
-        del_v = QPushButton("- VAR")
+        del_v = QPushButton("- Parameter")
         del_v.clicked.connect(
             lambda: self.s_vars_tbl.removeRow(self.s_vars_tbl.currentRow())
             if self.s_vars_tbl.currentRow() >= 0 else None
         )
         vbtns.addWidget(add_v)
         vbtns.addWidget(del_v)
+
+        self.s_brg_adv_btn = QPushButton("▸ Advanced: Logic–Analog Levels")
+        self.s_brg_adv_btn.setCheckable(True)
+        self.s_brg_adv_btn.setStyleSheet("text-align: left; color: #9fb0c7;")
+        self.s_brg_adv_box = QWidget()
+        brg_form = QFormLayout(self.s_brg_adv_box)
+        brg_form.setContentsMargins(0, 2, 0, 2)
         self.s_brg_vil, self.s_brg_vih = QLineEdit(), QLineEdit()
         self.s_brg_vol, self.s_brg_voh = QLineEdit(), QLineEdit()
         self.s_brg_rout = QLineEdit()
+        brg_form.addRow("Input Low / High (V)", self._pair_row(self.s_brg_vil, self.s_brg_vih))
+        brg_form.addRow("Output Low / High (V)", self._pair_row(self.s_brg_vol, self.s_brg_voh))
+        brg_form.addRow("Output Res. (Ω)", self.s_brg_rout)
+        self.s_brg_adv_box.setVisible(False)
+        self.s_brg_adv_btn.toggled.connect(self._toggle_brg_adv)
+
         apply_s = QPushButton("Apply Setup")
         apply_s.clicked.connect(self._apply_sim_setup)
 
-        sf.addRow("Title", self.s_title_edit)
-        sf.addRow("Analysis", self.s_analysis_combo)
-        self.s_tran_lbls = (QLabel("tstep"), QLabel("tstop"), QLabel("tmax"))
+        sf.addRow("Sheet Title", self.s_title_edit)
+        sf.addRow("Simulation Type", self.s_analysis_combo)
+        self.s_tran_lbls = (QLabel("Time Step (s)"), QLabel("Stop Time (s)"), QLabel("Max Step (s)"))
         for lbl, ed in zip(self.s_tran_lbls, (self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit)):
             sf.addRow(lbl, ed)
-        self.s_ac_lbls = (QLabel("sweep"), QLabel("points"), QLabel("fstart"), QLabel("fstop"))
+        self.s_ac_lbls = (QLabel("Sweep Scale"), QLabel("Points"), QLabel("Start Freq (Hz)"), QLabel("Stop Freq (Hz)"))
         for lbl, ed in zip(self.s_ac_lbls, (self.s_ac_sweep, self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop)):
             sf.addRow(lbl, ed)
-        self.s_dc_lbls = (QLabel("source"), QLabel("start"), QLabel("stop"), QLabel("step"))
+        self.s_dc_lbls = (QLabel("Source Name"), QLabel("Start Value"), QLabel("Stop Value"), QLabel("Step Size"))
         for lbl, ed in zip(self.s_dc_lbls, (self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step)):
             sf.addRow(lbl, ed)
+        sf.addRow(QLabel("Design Parameters"))
         sf.addRow(self.s_vars_tbl)
         sf.addRow(vbtns)
-        sf.addRow("VIL / VIH", self._pair_row(self.s_brg_vil, self.s_brg_vih))
-        sf.addRow("VOL / VOH", self._pair_row(self.s_brg_vol, self.s_brg_voh))
-        sf.addRow("R_out (Ω)", self.s_brg_rout)
+        sf.addRow(self.s_brg_adv_btn)
+        sf.addRow(self.s_brg_adv_box)
         sf.addRow(apply_s)
         iv.addWidget(self.sim_box)
         iv.addStretch(1)
@@ -2569,10 +3420,11 @@ class SchematicEditorWindow(QMainWindow):
         insp_scroll.setWidgetResizable(True)
         insp_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         insp_scroll.setWidget(insp)
-        insp_dock = QDockWidget("Inspector", self)
-        insp_dock.setWidget(insp_scroll)
-        insp_dock.setMinimumWidth(260)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, insp_dock)
+        self.insp_dock = QDockWidget("Inspector", self)
+        self.insp_dock.setWidget(insp_scroll)
+        self.insp_dock.setMinimumWidth(300)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.insp_dock)
+        self.resizeDocks([self.insp_dock], [320], Qt.Orientation.Horizontal)
 
         # Bottom dock: compact Console
         con_wrap = QWidget()
@@ -2581,11 +3433,19 @@ class SchematicEditorWindow(QMainWindow):
         con_layout.setSpacing(4)
 
         action_row = QHBoxLayout()
-        action_row.addWidget(QLabel("Preset:"))
+        action_row.addWidget(QLabel("Solver:"))
         self.retry_preset_combo = QComboBox()
-        self.retry_preset_combo.addItems(["gear", "gmin-step", "gear-relaxed"])
-        self.retry_btn = QPushButton("Retry")
-        self.retry_btn.clicked.connect(lambda: self.run_simulation(preset=self.retry_preset_combo.currentText()))
+        for label, preset_key in (
+            ("High Stability (Gear)", "gear"),
+            ("Convergence Assist (Gmin)", "gmin-step"),
+            ("Relaxed Accuracy (Fallback)", "gear-relaxed"),
+        ):
+            self.retry_preset_combo.addItem(label, preset_key)
+        self.retry_preset_combo.setToolTip("Alternative solver mode if the default simulation fails to converge")
+        self.retry_btn = QPushButton("Retry Sim")
+        self.retry_btn.clicked.connect(
+            lambda: self.run_simulation(preset=str(self.retry_preset_combo.currentData() or "gear"))
+        )
         clear_err_btn = QPushButton("Clear")
         clear_err_btn.clicked.connect(self._clear_error_highlights)
         action_row.addWidget(self.retry_preset_combo)
@@ -2608,10 +3468,22 @@ class SchematicEditorWindow(QMainWindow):
         self.console_tabs.addTab(self.console, "Raw Log")
         con_layout.addWidget(self.console_tabs)
 
-        con_dock = QDockWidget("Console", self)
-        con_dock.setWidget(con_wrap)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, con_dock)
-        self.resizeDocks([con_dock], [140], Qt.Orientation.Vertical)
+        self.con_dock = QDockWidget("Console", self)
+        self.con_dock.setWidget(con_wrap)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.con_dock)
+        self.resizeDocks([self.con_dock], [140], Qt.Orientation.Vertical)
+
+        self.window_menu.addSeparator()
+        self.window_menu.addAction(self.left_dock.toggleViewAction())
+        self.window_menu.addAction(self.insp_dock.toggleViewAction())
+        self.window_menu.addAction(self.con_dock.toggleViewAction())
+        self.window_menu.addSeparator()
+        self.window_menu.addAction("Show All Panels", self._show_all_panels)
+
+    def _show_all_panels(self) -> None:
+        for dock in (self.left_dock, self.insp_dock, self.con_dock):
+            dock.setVisible(True)
+            dock.raise_()
 
     def _pair_row(self, a: QWidget, b: QWidget) -> QWidget:
         w = QWidget()
@@ -2620,6 +3492,17 @@ class SchematicEditorWindow(QMainWindow):
         lay.addWidget(a)
         lay.addWidget(b)
         return w
+
+    def _current_analysis_kind(self) -> str:
+        return str(self.s_analysis_combo.currentData() or "tran")
+
+    def _toggle_io_adv(self, checked: bool) -> None:
+        self.c_io_adv_box.setVisible(checked)
+        self.c_io_adv_btn.setText(("▾ " if checked else "▸ ") + "Advanced Signal Levels (optional)")
+
+    def _toggle_brg_adv(self, checked: bool) -> None:
+        self.s_brg_adv_box.setVisible(checked)
+        self.s_brg_adv_btn.setText(("▾ " if checked else "▸ ") + "Advanced: Logic–Analog Levels")
 
     def _update_analysis_fields(self, kind: str) -> None:
         for w in (*self.s_tran_lbls, self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit):
@@ -2655,14 +3538,10 @@ class SchematicEditorWindow(QMainWindow):
             act.triggered.connect(lambda _=False, path=p: self.open_workspace_path(Path(path)))
 
     def _starter_doc(self, template_name: str) -> SchematicDoc:
-        if template_name == "Mixed-Signal Clock + RC":
-            return make_mixed_signal_example()
-        if template_name == "Empty Schematic":
-            return SchematicDoc(title="Main Schematic")
-        return make_rc_example()
+        return starter_doc_for_template(template_name)
 
     def _new_workspace_dialog(self) -> None:
-        if not self._confirm_discard():
+        if not self._confirm_discard_all():
             return
         default_parent = Path(str(self.settings.value("last_ws_parent", str(Path.home() / "MixSimWorkspaces"))))
         dlg = _NewWorkspaceDialog(default_parent, self)
@@ -2678,7 +3557,7 @@ class SchematicEditorWindow(QMainWindow):
         self._activate_workspace(ws)
 
     def _open_workspace_dialog(self) -> None:
-        if not self._confirm_discard():
+        if not self._confirm_discard_all():
             return
         folder = QFileDialog.getExistingDirectory(self, "Open MixSim Workspace Folder")
         if folder:
@@ -2705,16 +3584,40 @@ class SchematicEditorWindow(QMainWindow):
     def _activate_workspace(self, ws: Workspace) -> None:
         self.workspace = ws
         self._add_recent_workspace(ws.root)
+        # Clear existing tabs before loading workspace tabs.
+        while self._tabs:
+            tab = self._tabs.pop()
+            self.sch_tabs.removeTab(0)
+            if not sip.isdeleted(tab.undo_stack):
+                self.undo_group.removeStack(tab.undo_stack)
+            tab.view.deleteLater()
+
+        open_paths = ws.open_schematic_paths()
         active = ws.active_schematic_path()
-        if active is not None:
-            self.load_file(active, check_dirty=False)
-        else:
-            self._replace_doc(SchematicDoc(title="Untitled Schematic"), None)
+        if active is not None and all(p.resolve() != active.resolve() for p in open_paths):
+            open_paths.append(active)
+        if not open_paths and active is not None:
+            open_paths = [active]
+
+        target_tab = None
+        for p in open_paths:
+            try:
+                doc = SchematicDoc.from_json_string(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            is_act = active is not None and p.resolve() == active.resolve()
+            t = self._open_tab(doc, p, fit=True, make_active=is_act)
+            if is_act:
+                target_tab = t
+        if not self._tabs:
+            self._open_tab(SchematicDoc(title="Untitled Schematic"), None, fit=True)
+        elif target_tab is not None:
+            self.sch_tabs.setCurrentWidget(target_tab.view)
         self._refresh_project_tree()
         self.statusBar().showMessage(f"Workspace opened: {ws.name}")
 
     def _close_workspace(self) -> None:
-        if not self.workspace or not self._confirm_discard():
+        if not self.workspace or not self._confirm_discard_all():
             return
         self.workspace = None
         self._refresh_project_tree()
@@ -2740,7 +3643,8 @@ class SchematicEditorWindow(QMainWindow):
         ]
         bold = QFont()
         bold.setBold(True)
-        cur_resolved = self.current_path.resolve() if self.current_path else None
+        tab = self._active_tab()
+        cur_resolved = tab.path.resolve() if (tab and tab.path) else None
         for label, kind, files in sections:
             folder_item = QTreeWidgetItem([f"{label}/ ({len(files)})"])
             folder_item.setData(0, Qt.ItemDataRole.UserRole, ("folder", kind))
@@ -2754,17 +3658,45 @@ class SchematicEditorWindow(QMainWindow):
             self.proj_tree.addTopLevelItem(folder_item)
             folder_item.setExpanded(True)
 
+    def _open_verilog_window(self, path: Path) -> VerilogEditorWindow:
+        resolved = path.resolve()
+        win = self._verilog_wins.get(resolved)
+        if win is None or sip.isdeleted(win):
+            win = VerilogEditorWindow(resolved)
+            win.file_saved.connect(lambda _p: self.statusBar().showMessage(f"Saved {_p.name}"))
+            self._verilog_wins[resolved] = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
     def _open_project_file(self, path: Path) -> None:
         ext = path.suffix.lower()
-        if ext == ".json":
-            if self.current_path and path.resolve() == self.current_path.resolve():
-                return
-            if self._confirm_discard():
-                self.load_file(path, check_dirty=False)
+        if path.name.lower().endswith(".gtkw.json"):
+            self._open_waveform_session(path)
+        elif ext == ".json":
+            self.load_file(path, check_dirty=False, in_new_tab=True)
         elif ext in (".v", ".sv"):
-            _TextFileDialog(path, self).exec()
+            self._open_verilog_window(path)
         elif ext in (".bin", ".mxsw"):
             self._show_waveform_file(path)
+
+    def _open_waveform_session(self, session_path: Path) -> None:
+        from waveform_viewer import WaveformAnalyzerWindow
+
+        if self._waveform_win is None or sip.isdeleted(self._waveform_win):
+            self._waveform_win = WaveformAnalyzerWindow()
+        try:
+            data = json.loads(session_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            QMessageBox.critical(self, "Session Error", str(exc))
+            return
+        src = data.get("source_file", "")
+        if src and Path(src).is_file():
+            self._waveform_win.load_file(src)
+        self._waveform_win.apply_session_dict(data)
+        self._waveform_win.show()
+        self._waveform_win.raise_()
 
     def _on_project_item_activated(self, item: QTreeWidgetItem, _col: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
@@ -2779,7 +3711,19 @@ class SchematicEditorWindow(QMainWindow):
         data = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         if data and data[0] == "file":
             fpath = Path(data[1])
-            menu.addAction("Open", lambda: self._open_project_file(fpath))
+            low = fpath.name.lower()
+            if low.endswith(".json") and not low.endswith(".gtkw.json"):
+                menu.addAction("Open in Tab", lambda: self._open_project_file(fpath))
+                menu.addAction("Open in New Window", lambda: self._open_schematic_in_new_window(fpath))
+                menu.addAction("Duplicate Schematic...", lambda: self._project_duplicate_schematic(fpath))
+            elif low.endswith((".v", ".sv")):
+                menu.addAction("Edit in HDL Window", lambda: self._open_verilog_window(fpath))
+            elif low.endswith((".bin", ".mxsw")):
+                menu.addAction("Open Waveforms", lambda: self._show_waveform_file(fpath))
+                menu.addAction("Open in New Waveform Window", lambda: self._show_waveform_file(fpath, new_window=True))
+            else:
+                menu.addAction("Open", lambda: self._open_project_file(fpath))
+            menu.addSeparator()
             menu.addAction("Rename...", lambda: self._project_rename_file(fpath))
             menu.addAction("Delete", lambda: self._project_delete_file(fpath))
         else:
@@ -2788,19 +3732,53 @@ class SchematicEditorWindow(QMainWindow):
             menu.addAction("Import File...", self._project_import_file)
         menu.exec(self.proj_tree.viewport().mapToGlobal(pos))
 
-    def _project_new_schematic(self) -> None:
-        if not self.workspace or not self._confirm_discard():
+    def _project_duplicate_schematic(self, path: Path) -> None:
+        if not self.workspace:
             return
-        name, ok = QInputDialog.getText(self, "New Schematic", "Schematic name:")
+        name, ok = QInputDialog.getText(self, "Duplicate Schematic", "New schematic name:", text=f"{path.stem}_copy")
         if not ok or not name.strip():
             return
         try:
-            doc = SchematicDoc(title=name.strip())
-            path = self.workspace.create_schematic(name.strip(), doc.to_json_string())
+            dst = self.workspace.create_schematic(name.strip(), path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            QMessageBox.warning(self, "Duplicate Failed", str(exc))
+            return
+        self.load_file(dst, check_dirty=False, in_new_tab=True)
+
+    def _new_schematic_action(self) -> None:
+        if self.workspace is not None:
+            self._project_new_schematic()
+            return
+        ans = QMessageBox.question(
+            self,
+            "Workspace Recommended",
+            "Create a workspace first to keep multiple schematics, Verilog files, and results organized?\n\n"
+            "Click Yes to create a workspace, or No to add an untitled schematic tab.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._new_workspace_dialog()
+        elif ans == QMessageBox.StandardButton.No:
+            self._open_tab(SchematicDoc(title="Untitled Schematic"), None, fit=True)
+
+    def _project_new_schematic(self) -> None:
+        if not self.workspace:
+            return
+        dlg = _NewSchematicDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, template = dlg.values()
+        if not name:
+            return
+        try:
+            doc = self._starter_doc(template)
+            doc.title = name
+            path = self.workspace.create_schematic(name, doc.to_json_string())
         except Exception as exc:
             QMessageBox.warning(self, "Create Failed", str(exc))
             return
-        self._replace_doc(doc, path)
+        self._open_tab(doc, path, fit=True, make_active=True)
+        self._refresh_project_tree()
 
     def _project_new_verilog(self) -> None:
         if not self.workspace:
@@ -2814,7 +3792,7 @@ class SchematicEditorWindow(QMainWindow):
             QMessageBox.warning(self, "Create Failed", str(exc))
             return
         self._refresh_project_tree()
-        _TextFileDialog(path, self).exec()
+        self._open_verilog_window(path)
 
     def _project_import_file(self) -> None:
         if not self.workspace:
@@ -2843,9 +3821,11 @@ class SchematicEditorWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Rename Failed", str(exc))
             return
-        if self.current_path and path.resolve() == self.current_path.resolve():
-            self.current_path = dst
-            self._update_title()
+        for t in self._tabs:
+            if t.path and t.path.resolve() == path.resolve():
+                t.path = dst
+                self._update_tab_label(t)
+        self._update_title()
         self._refresh_project_tree()
 
     def _project_delete_file(self, path: Path) -> None:
@@ -2854,20 +3834,26 @@ class SchematicEditorWindow(QMainWindow):
         ans = QMessageBox.question(self, "Delete File", f"Delete '{path.name}' from disk?")
         if ans != QMessageBox.StandardButton.Yes:
             return
-        was_current = self.current_path is not None and path.resolve() == self.current_path.resolve()
         try:
             self.workspace.delete_file(path)
         except Exception as exc:
             QMessageBox.warning(self, "Delete Failed", str(exc))
             return
-        if was_current:
+        for i in range(len(self._tabs) - 1, -1, -1):
+            t = self._tabs[i]
+            if t.path and t.path.resolve() == path.resolve():
+                self.sch_tabs.removeTab(i)
+                self._tabs.pop(i)
+                if not sip.isdeleted(t.undo_stack):
+                    self.undo_group.removeStack(t.undo_stack)
+                t.view.deleteLater()
+        if not self._tabs:
             nxt = self.workspace.active_schematic_path()
             if nxt is not None:
-                self.load_file(nxt, check_dirty=False)
+                self.load_file(nxt, check_dirty=False, in_new_tab=True)
             else:
-                self._replace_doc(SchematicDoc(title="Untitled Schematic"), None)
-        else:
-            self._refresh_project_tree()
+                self._open_tab(SchematicDoc(title="Untitled Schematic"), None, fit=True)
+        self._refresh_project_tree()
 
     # ---- Inspector ----
 
@@ -2986,6 +3972,7 @@ class SchematicEditorWindow(QMainWindow):
 
         self.c_verilog_edit.setText(c.verilog_path)
         self._set_pair_visible(self.c_verilog_lbl, self.c_verilog_row, is_verilog)
+        self.c_sync_pins_btn.setVisible(is_verilog)
 
         active_io = {k: (lbl, ph) for k, lbl, ph in (_CLK_IO_FIELDS if sid == "CLK" else _VERILOG_IO_FIELDS if is_verilog else ())}
         for key, (lbl, ed) in self.c_io_rows.items():
@@ -2998,6 +3985,13 @@ class SchematicEditorWindow(QMainWindow):
                 else:
                     ed.setText(c.params.get(key, ""))
             self._set_pair_visible(lbl, ed, spec is not None)
+        has_adv_io = any(k != "clk_hz" for k in active_io)
+        self.c_io_adv_btn.setVisible(has_adv_io)
+        if not has_adv_io:
+            self.c_io_adv_box.setVisible(False)
+            self.c_io_adv_btn.setChecked(False)
+        else:
+            self.c_io_adv_box.setVisible(self.c_io_adv_btn.isChecked())
 
     def _refresh_inspector(self) -> None:
         if sip.isdeleted(self.scene) or sip.isdeleted(self.comp_box):
@@ -3034,14 +4028,17 @@ class SchematicEditorWindow(QMainWindow):
             self.s_title_edit.setText(self.doc.title)
             analysis = next((d for d in self.doc.directives if d.type in ("tran", "ac", "dc", "op")), None)
             kind = analysis.type if analysis else "tran"
-            self.s_analysis_combo.setCurrentText(kind)
+            idx_a = self.s_analysis_combo.findData(kind)
+            self.s_analysis_combo.setCurrentIndex(idx_a if idx_a >= 0 else 0)
             tran = analysis if analysis and analysis.type == "tran" else None
             ac = analysis if analysis and analysis.type == "ac" else None
             dc = analysis if analysis and analysis.type == "dc" else None
             self.s_tstep_edit.setText(f"{tran.tstep:g}" if tran else "5e-6")
             self.s_tstop_edit.setText(f"{tran.tstop:g}" if tran else "5e-3")
             self.s_tmax_edit.setText(f"{tran.tmax:g}" if tran else "0")
-            self.s_ac_sweep.setCurrentText(ac.sweep_type if ac and ac.sweep_type else "dec")
+            sw_val = ac.sweep_type if ac and ac.sweep_type else "dec"
+            sw_idx = self.s_ac_sweep.findData(sw_val)
+            self.s_ac_sweep.setCurrentIndex(sw_idx if sw_idx >= 0 else 0)
             self.s_ac_pts.setText(str(ac.points) if ac and ac.points else "50")
             self.s_ac_fstart.setText(f"{ac.fstart:g}" if ac else "10")
             self.s_ac_fstop.setText(f"{ac.fstop:g}" if ac else "1e6")
@@ -3065,6 +4062,86 @@ class SchematicEditorWindow(QMainWindow):
             self.s_brg_voh.setText(f"{br.get('voh', 3.3):g}")
             self.s_brg_rout.setText(f"{br.get('r_out', 50.0):g}")
             self.sim_box.setVisible(True)
+
+    def _resolve_verilog_path(self, raw: str) -> Optional[Path]:
+        if not raw.strip():
+            return None
+        p = Path(raw.strip())
+        if p.is_absolute():
+            return p
+        if self.current_path is not None:
+            cand = (self.current_path.parent / p).resolve()
+            if cand.exists():
+                return cand
+        if self.workspace is not None:
+            cand = (self.workspace.rtl_dir / p).resolve()
+            if cand.exists():
+                return cand
+        return p.resolve()
+
+    def _edit_selected_verilog(self) -> None:
+        resolved = self._resolve_verilog_path(self.c_verilog_edit.text())
+        if resolved is None or not resolved.is_file():
+            QMessageBox.information(self, "No Verilog File", "Pick or create a Verilog (.v / .sv) file first.")
+            return
+        self._open_verilog_window(resolved)
+
+    def _new_verilog_for_selected(self) -> None:
+        name, ok = QInputDialog.getText(self, "New Verilog Block", "Module name:", text="my_logic")
+        if not ok or not name.strip():
+            return
+        try:
+            if self.workspace is not None:
+                p = self.workspace.create_verilog(name.strip())
+                self._refresh_project_tree()
+            else:
+                target, _ = QFileDialog.getSaveFileName(self, "Save Verilog Module", f"{name.strip()}.v", "Verilog (*.v *.sv)")
+                if not target:
+                    return
+                p = Path(target)
+                mod = re.sub(r"[^A-Za-z0-9_]", "_", p.stem) or "my_logic"
+                p.write_text(
+                    f"module {mod}(\n    input logic clk,\n    output logic q\n);\n"
+                    f"    always_ff @(posedge clk) q <= ~q;\nendmodule\n",
+                    encoding="utf-8",
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "Create Failed", str(exc))
+            return
+        if self.workspace and self.current_path:
+            self.c_verilog_edit.setText(self.workspace.portable_path(p, self.current_path.parent))
+        else:
+            self.c_verilog_edit.setText(p.as_posix())
+        self._apply_component()
+        self._open_verilog_window(p)
+
+    def _sync_selected_verilog_pins(self) -> None:
+        if not self._inspected_comp_id:
+            return
+        old = next((c for c in self.doc.components if c.id == self._inspected_comp_id), None)
+        if not old or old.symbol_id != "VERILOG":
+            return
+        resolved = self._resolve_verilog_path(self.c_verilog_edit.text() or old.verilog_path)
+        if resolved is None or not resolved.is_file():
+            QMessageBox.warning(self, "Verilog File Not Found", "Select an existing .v / .sv file first.")
+            return
+        mod_name, ports = parse_verilog_ports(resolved.read_text(encoding="utf-8", errors="replace"))
+        if not ports:
+            QMessageBox.warning(self, "No Ports Found", f"Could not detect input/output ports in '{resolved.name}'.")
+            return
+        inputs = [n for d, n in ports if d == "input"]
+        outputs = [n for d, n in ports if d in ("output", "inout")]
+        pins: list[PinDef] = []
+        for i, pname in enumerate(inputs):
+            pins.append(PinDef(f"in{i + 1}", pname, (0, 20 * (i + 1)), "digital", "input"))
+        for i, pname in enumerate(outputs):
+            pins.append(PinDef(f"out{i + 1}", pname, (60, 20 * (i + 1)), "digital", "output"))
+        updated = copy.deepcopy(old)
+        updated.pins = pins
+        self.undo_stack.push(EditComponentCommand(self.doc, old.id, updated, self.scene.rebuild))
+        self.statusBar().showMessage(
+            f"Synced {len(pins)} pin(s) from module '{mod_name}' ({resolved.name})"
+        )
 
     def _browse_verilog(self) -> None:
         start_dir = str(self.workspace.rtl_dir) if self.workspace else ""
@@ -3163,7 +4240,7 @@ class SchematicEditorWindow(QMainWindow):
         )
 
     def _apply_sim_setup(self) -> None:
-        kind = self.s_analysis_combo.currentText()
+        kind = self._current_analysis_kind()
         try:
             if kind == "tran":
                 ad = DirectiveDef(
@@ -3176,7 +4253,7 @@ class SchematicEditorWindow(QMainWindow):
             elif kind == "ac":
                 ad = DirectiveDef(
                     type="ac",
-                    sweep_type=self.s_ac_sweep.currentText(),
+                    sweep_type=str(self.s_ac_sweep.currentData() or "dec"),
                     points=int(float(self.s_ac_pts.text().strip() or "50")),
                     fstart=float(self.s_ac_fstart.text().strip() or "10"),
                     fstop=float(self.s_ac_fstop.text().strip() or "1e6"),
@@ -3229,24 +4306,28 @@ class SchematicEditorWindow(QMainWindow):
     # ---- Schematic File I/O ----
 
     def _replace_doc(self, new_doc: SchematicDoc, path: Optional[Path]) -> None:
-        self.doc = new_doc
-        self.current_path = path
-        self.undo_stack.clear()
-        self.undo_stack.setClean()
-        self.scene.doc = new_doc
-        self.scene.set_mode("select")
-        self.scene.set_error_components(set())
-        self.scene.rebuild(select_comps=set(), select_wires=set())
-        self.view.fit_all()
+        tab = self._active_tab()
+        if tab is None:
+            self._open_tab(new_doc, path, fit=True)
+            return
+        tab.doc = new_doc
+        tab.path = path
+        tab.undo_stack.clear()
+        tab.undo_stack.setClean()
+        tab.scene.doc = new_doc
+        tab.scene.set_mode("select")
+        tab.scene.set_error_components(set())
+        tab.scene.rebuild(select_comps=set(), select_wires=set())
+        tab.view.fit_all()
+        self._update_tab_label(tab)
         if self.workspace and path is not None:
             self.workspace.set_active_schematic(path)
+        self._persist_open_tabs()
         self._refresh_project_tree()
         self._update_title()
 
     def _new_doc(self) -> None:
-        if not self._confirm_discard():
-            return
-        self._replace_doc(SchematicDoc(title="Untitled Schematic"), None)
+        self._new_schematic_action()
 
     def _load_rc_example(self) -> None:
         if not self._confirm_discard():
@@ -3259,43 +4340,72 @@ class SchematicEditorWindow(QMainWindow):
         self._replace_doc(make_mixed_signal_example(), None)
 
     def _open_dialog(self) -> None:
-        if not self._confirm_discard():
-            return
         start_dir = str(self.workspace.schematics_dir) if self.workspace else ""
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Schematic", start_dir, "MixSim Schematic (*.json);;All Files (*)"
         )
         if path:
-            self.load_file(path, check_dirty=False)
+            self.load_file(path, check_dirty=False, in_new_tab=True)
 
-    def load_file(self, path: str | Path, check_dirty: bool = True) -> None:
-        if check_dirty and not self._confirm_discard():
+    def load_file(self, path: str | Path, check_dirty: bool = True, in_new_tab: bool = False) -> None:
+        p = Path(path).resolve()
+        if in_new_tab:
+            for i, t in enumerate(self._tabs):
+                if t.path is not None and t.path.resolve() == p:
+                    self.sch_tabs.setCurrentIndex(i)
+                    return
+        if not in_new_tab and check_dirty and not self._confirm_discard():
             return
-        p = Path(path)
         try:
             doc = SchematicDoc.from_json_string(p.read_text(encoding="utf-8"))
         except Exception as exc:
             QMessageBox.critical(self, "Open Error", str(exc))
             return
-        self._replace_doc(doc, p)
+        if in_new_tab:
+            self._open_tab(doc, p, fit=True, make_active=True)
+            if self.workspace:
+                self.workspace.set_active_schematic(p)
+            self._refresh_project_tree()
+        else:
+            self._replace_doc(doc, p)
 
-    def _save(self) -> bool:
-        if self.current_path is None:
+    def _save_tab(self, tab: SchematicTab) -> bool:
+        if tab.path is None:
+            idx = self.sch_tabs.indexOf(tab.view)
+            if idx >= 0:
+                self.sch_tabs.setCurrentIndex(idx)
             return self._save_as()
         try:
-            self.current_path.write_text(self.doc.to_json_string(), encoding="utf-8")
+            tab.path.write_text(tab.doc.to_json_string(), encoding="utf-8")
         except Exception as exc:
             QMessageBox.critical(self, "Save Error", str(exc))
             return False
-        self.undo_stack.setClean()
+        tab.undo_stack.setClean()
+        self._update_tab_label(tab)
         self._update_title()
         self._refresh_project_tree()
-        self.statusBar().showMessage(f"Saved {self.current_path.name}")
+        self.statusBar().showMessage(f"Saved {tab.path.name}")
+        self.file_saved.emit(tab.path)
         return True
 
+    def _save(self) -> bool:
+        tab = self._active_tab()
+        return False if tab is None else self._save_tab(tab)
+
+    def _save_all(self) -> bool:
+        ok = True
+        for tab in list(self._tabs):
+            if not sip.isdeleted(tab.undo_stack) and not tab.undo_stack.isClean():
+                if not self._save_tab(tab):
+                    ok = False
+        return ok
+
     def _save_as(self) -> bool:
+        tab = self._active_tab()
+        if tab is None:
+            return False
         default_dir = self.workspace.schematics_dir if self.workspace else Path.cwd()
-        safe_title = re.sub(r'[<>:"/\\|?*]+', "_", self.doc.title).strip() or "schematic"
+        safe_title = re.sub(r'[<>:"/\\|?*]+', "_", tab.doc.title).strip() or "schematic"
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Schematic", str(default_dir / f"{safe_title}.json"), "MixSim Schematic (*.json)"
         )
@@ -3303,17 +4413,20 @@ class SchematicEditorWindow(QMainWindow):
             return False
         target = Path(path)
         try:
-            target.write_text(self.doc.to_json_string(), encoding="utf-8")
+            target.write_text(tab.doc.to_json_string(), encoding="utf-8")
         except Exception as exc:
             QMessageBox.critical(self, "Save Error", str(exc))
             return False
-        self.current_path = target
+        tab.path = target
+        tab.undo_stack.setClean()
+        self._update_tab_label(tab)
         if self.workspace:
             self.workspace.set_active_schematic(target)
-        self.undo_stack.setClean()
+        self._persist_open_tabs()
         self._update_title()
         self._refresh_project_tree()
         self.statusBar().showMessage(f"Saved {target.name}")
+        self.file_saved.emit(target)
         return True
 
     # ---- Simulation & Console ----
@@ -3385,14 +4498,49 @@ class SchematicEditorWindow(QMainWindow):
         self._set_sim_busy(False)
         self.console_status_lbl.setText("Stopped")
 
-    def _show_waveform_file(self, bin_path: Path) -> None:
+    def _show_waveform_file(self, bin_path: Path, new_window: bool = False) -> None:
         from waveform_viewer import WaveformAnalyzerWindow
 
-        if self._waveform_win is None:
+        if new_window:
+            win = WaveformAnalyzerWindow(bin_path)
+            self._extra_wf_wins.append(win)
+            win.show()
+            win.raise_()
+            return
+        if self._waveform_win is None or sip.isdeleted(self._waveform_win):
             self._waveform_win = WaveformAnalyzerWindow()
         self._waveform_win.load_file(bin_path)
         self._waveform_win.show()
         self._waveform_win.raise_()
+
+    def _prepare_sim_paths(self) -> Optional[tuple[Path, Path, Path]]:
+        """Return (schematic_json, work_dir, out_bin) isolated per schematic."""
+        if self.workspace is not None:
+            out_bin = self.workspace.sim_output_for(self.current_path, self.doc.title)
+            if self.current_path is not None:
+                if not self._save():
+                    return None
+                sch_path = self.current_path
+                work_dir = self.workspace.sim_dir / f".work_{out_bin.stem}"
+                work_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                work_dir = self.workspace.sim_dir / f".work_{out_bin.stem}_{id(self)}"
+                work_dir.mkdir(parents=True, exist_ok=True)
+                sch_path = work_dir / "schematic.json"
+                sch_path.write_text(self.doc.to_json_string(), encoding="utf-8")
+            return sch_path, work_dir, out_bin
+
+        if self._sim_tmpdir is None:
+            self._sim_tmpdir = tempfile.TemporaryDirectory(prefix="mixsim_sim_")
+        work_dir = Path(self._sim_tmpdir.name)
+        if self.current_path is not None:
+            if not self._save():
+                return None
+            sch_path = self.current_path
+        else:
+            sch_path = work_dir / "schematic.json"
+            sch_path.write_text(self.doc.to_json_string(), encoding="utf-8")
+        return sch_path, work_dir, work_dir / "result.bin"
 
     def run_simulation(self, preset: Optional[str] = None) -> None:
         if self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning:
@@ -3410,31 +4558,11 @@ class SchematicEditorWindow(QMainWindow):
         self.console_status_lbl.setText(f"Running{label}...")
         self._set_sim_busy(True)
 
-        if self.workspace is not None:
-            work_dir = self.workspace.sim_dir
-            work_dir.mkdir(parents=True, exist_ok=True)
-            if self.current_path is not None:
-                if not self._save():
-                    self._set_sim_busy(False)
-                    return
-                sch_path = self.current_path
-            else:
-                sch_path = work_dir / "_unsaved_schematic.json"
-                sch_path.write_text(self.doc.to_json_string(), encoding="utf-8")
-            self._sim_out_bin = self.workspace.sim_output_for(self.current_path, self.doc.title)
-        else:
-            if self._sim_tmpdir is None:
-                self._sim_tmpdir = tempfile.TemporaryDirectory(prefix="mixsim_sim_")
-            work_dir = Path(self._sim_tmpdir.name)
-            if self.current_path is not None:
-                if not self._save():
-                    self._set_sim_busy(False)
-                    return
-                sch_path = self.current_path
-            else:
-                sch_path = work_dir / "schematic.json"
-                sch_path.write_text(self.doc.to_json_string(), encoding="utf-8")
-            self._sim_out_bin = work_dir / "result.bin"
+        paths = self._prepare_sim_paths()
+        if paths is None:
+            self._set_sim_busy(False)
+            return
+        sch_path, work_dir, self._sim_out_bin = paths
 
         proc = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
@@ -3510,10 +4638,11 @@ class SchematicEditorWindow(QMainWindow):
         if self.workspace:
             self._refresh_project_tree()
         if self._sim_out_bin and self._sim_out_bin.exists():
+            self.simulation_finished.emit(self._sim_out_bin)
             self._show_waveform_file(self._sim_out_bin)
 
 
-_APP_ICON = Path(__file__).resolve().parent.parent / "img" / ("mixsim.ico" if sys.platform == "win32" else "mixsim.png")
+_APP_ICON = Path(__file__).resolve().parent.parent / "img" / ("schematic.ico" if sys.platform == "win32" else "schematic.png")
 
 
 def main() -> int:
@@ -3525,7 +4654,20 @@ def main() -> int:
     if _APP_ICON.exists():
         app.setWindowIcon(QIcon(str(_APP_ICON)))
     init_path = sys.argv[1] if len(sys.argv) > 1 else None
-    win = SchematicEditorWindow(init_path)
+    if init_path is None:
+        from app import MixSimWindow
+
+        win = MixSimWindow()
+        win.show()
+        return app.exec()
+    p = Path(init_path)
+    if p.is_dir() or p.name == WORKSPACE_FILE:
+        from app import WorkspaceWindow
+
+        ws = open_workspace(p) if (p.is_file() or (p / WORKSPACE_FILE).is_file()) else init_workspace(p)
+        win = WorkspaceWindow(ws)
+    else:
+        win = SchematicEditorWindow(p)
     win.show()
     return app.exec()
 

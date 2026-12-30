@@ -248,7 +248,7 @@ def test_phase4_symbols_mirror_setup_and_mixed_example() -> None:
 
     # EditDocSettingsCommand handles analysis, VAR, and default_bridge byte-for-byte
     before2 = win.doc.to_json_string()
-    win.s_analysis_combo.setCurrentText("ac")
+    win.s_analysis_combo.setCurrentIndex(win.s_analysis_combo.findData("ac"))
     win.s_ac_pts.setText("100")
     win.s_ac_fstart.setText("10")
     win.s_ac_fstop.setText("1e6")
@@ -630,6 +630,396 @@ def test_inspector_wire_drag_and_quit_guard() -> None:
     print("OK: context-sensitive inspector, wire rubber-banding, wire left-drag, quit guard")
 
 
+def test_drag_optimizations_and_edge_cases() -> None:
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # 1. T-junction perpendicular drag slides smoothly along rail without diagonal wires or redundant stubs.
+    t_doc = se.SchematicDoc(
+        components=[se.ComponentDef("C1", "C", "1u", (50, 40))],
+        wires=[
+            se.WireDef("rail", (0, 0), (100, 0)),
+            se.WireDef("drop", (50, 0), (50, 40)),
+        ],
+    )
+    upd_slide, stubs_slide = se.compute_connected_wire_updates(t_doc, {"C1": (20, 0)}, {})
+    assert upd_slide == {"drop": ((70, 0), (70, 40))}, upd_slide
+    assert stubs_slide == [], stubs_slide
+
+    # Dragging past the end of the rail extends orthogonally from the rail endpoint.
+    upd_past, stubs_past = se.compute_connected_wire_updates(t_doc, {"C1": (70, 0)}, {})
+    assert upd_past == {"drop": ((120, 0), (120, 40))}, upd_past
+    assert stubs_past == [((100, 0), (120, 0))], stubs_past
+
+    # 2. Blocked corner still stays orthogonal via stub instead of turning diagonal.
+    blk_doc = se.SchematicDoc(
+        components=[
+            se.ComponentDef("R1", "R", "1k", (10, -40)),
+            se.ComponentDef("C1", "C", "1u", (50, 40)),
+        ],
+        wires=[
+            se.WireDef("top", (50, -40), (50, 0)),
+            se.WireDef("left", (0, 0), (50, 0)),
+            se.WireDef("drop", (50, 0), (50, 40)),
+        ],
+    )
+    upd_blk, stubs_blk = se.compute_connected_wire_updates(blk_doc, {"C1": (20, 0)}, {})
+    assert upd_blk == {"drop": ((70, 0), (70, 40))}, upd_blk
+    assert stubs_blk == [((50, 0), (70, 0))], stubs_blk
+
+    # 3. Collapsing an unlabeled wire to zero length removes it cleanly and undo/redo restores byte-for-byte.
+    win = se.SchematicEditorWindow()
+    before_json = win.doc.to_json_string()
+    r1_pos = next(c for c in win.doc.components if c.id == "R1").position
+    p0 = QPointF(win.view.mapFromScene(QPointF(r1_pos[0] + 20, r1_pos[1])))
+    p_collapse = QPointF(win.view.mapFromScene(QPointF(r1_pos[0] - 40, r1_pos[1])))  # R1 left by -60 collapses w2
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, p0, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, p_collapse, p_collapse, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, p_collapse, p_collapse, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert all(w.id != "w2" for w in win.doc.wires), [w.id for w in win.doc.wires]
+    after_json = win.doc.to_json_string()
+    win.undo_stack.undo()
+    assert win.doc.to_json_string() == before_json
+    win.undo_stack.redo()
+    assert win.doc.to_json_string() == after_json
+    win.undo_stack.undo()
+
+    # 4. Dragging out and back to origin pushes no undo command; cancel restores live junctions.
+    orig_junc = list(win.scene._junctions)
+    p_out = QPointF(win.view.mapFromScene(QPointF(r1_pos[0] + 20, r1_pos[1] - 20)))
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, p0, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, p_out, p_out, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    win.scene.cancel_active_drag()
+    assert win.scene._junctions == orig_junc
+    assert win.undo_stack.isClean()
+
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, p0, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, p_out, p_out, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, p0, p0, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, p0, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert win.undo_stack.isClean()
+
+    # 5. Live junction moves with dragged ground rail w6.
+    g_p0 = QPointF(win.view.mapFromScene(QPointF(20, 120)))
+    g_p1 = QPointF(win.view.mapFromScene(QPointF(20, 140)))
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, g_p0, g_p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, g_p1, g_p1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert (60, 140) in win.scene._junctions and (60, 120) not in win.scene._junctions, win.scene._junctions
+    win.scene.cancel_active_drag()
+    assert (60, 120) in win.scene._junctions
+
+    # 6. Ctrl-click deselect on one item must not drag another selected item.
+    win.scene.clearSelection()
+    win.scene._comp_items["R1"].setSelected(True)
+    win.scene._comp_items["C1"].setSelected(True)
+    c1_pos = next(c for c in win.doc.components if c.id == "C1").position
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, p0, p0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier),
+        QMouseEvent(QEvent.Type.MouseMove, p_out, p_out, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, p_out, p_out, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert next(c for c in win.doc.components if c.id == "C1").position == c1_pos
+    assert win.undo_stack.isClean()
+
+    # 7. Zoomed-out wire drag (scale < 1.0) grabs a nearby wire cleanly.
+    win.view.resetTransform()
+    win.view.scale(0.5, 0.5)
+    win.view.centerOn(80, 60)
+    app.processEvents()
+    zw0 = QPointF(win.view.mapFromScene(QPointF(120, 12)))  # 12 scene units off w3 (outside 5u stroke, inside zoomed-out pick tol)
+    zw1 = QPointF(win.view.mapFromScene(QPointF(120, 32)))
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, zw0, zw0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, zw1, zw1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, zw1, zw1, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    w3 = next(w for w in win.doc.wires if w.id == "w3")
+    assert w3.start[1] == 20 and w3.end[1] == 20, (w3.start, w3.end)
+
+    # 8. String-wire behavior: dragging rc_out diagonally locks perpendicular to its axis,
+    #    leaves no overlapping stubs or double junction dots, and collapses cleanly when dragged back.
+    win.doc = se.make_mixed_signal_example()
+    win.scene.doc = win.doc
+    win.scene.rebuild()
+    win.view.resetTransform()
+    win.view.scale(1.6, 1.6)
+    win.view.centerOn(100, 0)
+    app.processEvents()
+    wp0 = QPointF(win.view.mapFromScene(QPointF(130, 0)))
+    wp_diag = QPointF(win.view.mapFromScene(QPointF(180, -60)))  # diagonal (+50, -60)
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, wp0, wp0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, wp_diag, wp_diag, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, wp_diag, wp_diag, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    w1 = next(w for w in win.doc.wires if w.id == "w1")
+    assert (w1.start, w1.end) == ((100, -60), (160, -60)), (w1.start, w1.end)
+    assert se.find_junction_points(win.doc) == [], se.find_junction_points(win.doc)
+    # Dragging w1 back down collapses both vertical legs back to a single clean wire.
+    wb0 = QPointF(win.view.mapFromScene(QPointF(130, -60)))
+    wb1 = QPointF(win.view.mapFromScene(QPointF(130, 0)))
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, wb0, wb0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, wb1, wb1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, wb1, wb1, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert len(win.doc.wires) == 3, win.doc.wires
+
+    # 9. Multi-step diagonal wire drags and T-junction wire drags never break connectivity.
+    d_t = se.make_mixed_signal_example()
+    for delta in [(-30, 10), (-10, 30)]:
+        u, s = se.compute_connected_wire_updates(d_t, {}, {"w1": delta})
+        for wid, (ns, ne) in u.items():
+            w = next(x for x in d_t.wires if x.id == wid)
+            w.start, w.end = ns, ne
+        used = {w.id for w in d_t.wires}
+        for i, (a, b) in enumerate(s, 1):
+            while f"wx{i}" in used:
+                i += 1
+            used.add(f"wx{i}")
+            d_t.wires.append(se.WireDef(f"wx{i}", a, b))
+    # Verify R1.2 (100,0) still reaches C1.1 (160,0).
+    pts = {(100, 0), (160, 0)}
+    for w in d_t.wires:
+        pts.add(w.start)
+        pts.add(w.end)
+    vis, q = {(100, 0)}, [(100, 0)]
+    while q:
+        cur = q.pop()
+        for op in pts:
+            if op not in vis and any(
+                se.point_on_segment(cur, w.start, w.end) and se.point_on_segment(op, w.start, w.end)
+                for w in d_t.wires
+            ):
+                vis.add(op)
+                q.append(op)
+    assert (160, 0) in vis, d_t.wires
+
+    # T-junction vertical wire follows horizontal rail stretched vertically (no gap).
+    d_tj = se.SchematicDoc(
+        components=[],
+        wires=[se.WireDef("rail", (0, 0), (100, 0)), se.WireDef("tap", (50, 0), (50, 40))],
+    )
+    u_tj, s_tj = se.compute_connected_wire_updates(d_tj, {}, {"rail": (0, -20)})
+    assert u_tj["rail"] == ((0, -20), (100, -20)) and u_tj["tap"] == ((50, -20), (50, 40)), (u_tj, s_tj)
+    assert s_tj == [], s_tj
+
+    win.undo_stack.setClean()
+    win.close()
+    app.processEvents()
+    print("OK: drag optimizations, T-junction sliding, zero-length cleanup, live junctions, zoomed-out pick")
+
+
+def test_multitab_verilog_sync_and_hub_ui() -> None:
+    import app as app_mod
+    import workspace as ws_mod
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # Verilog port parser handles ANSI ports and comments.
+    mod, ports = se.parse_verilog_ports(
+        "// header\nmodule counter #(parameter W=4) (\n"
+        "    input logic clk, input logic rst_n, /* comment */\n"
+        "    output logic [3:0] q, output logic done\n"
+        ");\nendmodule\n"
+    )
+    assert mod == "counter"
+    assert ports == [("input", "clk"), ("input", "rst_n"), ("output", "q"), ("output", "done")], ports
+
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td)
+        ws = ws_mod.create_workspace(parent, "multi_proj", se.make_rc_example().to_json_string())
+        s2 = ws.create_schematic("stage2", se.make_mixed_signal_example().to_json_string())
+        vfile = ws.create_verilog("alu_ctrl")
+        vfile.write_text(
+            "module alu_ctrl(input logic clk, input logic en, output logic ready);\n"
+            "  always_ff @(posedge clk) ready <= en;\n"
+            "endmodule\n",
+            encoding="utf-8",
+        )
+
+        # Workspace tracks multiple open schematics and restores them in tabs.
+        ws.set_open_schematics([ws.schematics_dir / "main.json", s2])
+        win = se.SchematicEditorWindow(ws.root)
+        assert win.sch_tabs.count() == 2, f"expected 2 tabs, got {win.sch_tabs.count()}"
+        assert win.current_path is not None and win.current_path.name == "stage2.json"
+
+        # Switching tabs switches doc/undo_stack without discarding changes.
+        win.sch_tabs.setCurrentIndex(0)
+        assert win.current_path is not None and win.current_path.name == "main.json"
+        assert len(win.doc.components) == 4
+        win.sch_tabs.setCurrentIndex(1)
+        assert win.current_path is not None and win.current_path.name == "stage2.json"
+
+        # Plain-language labels and collapsed Advanced panels by default.
+        assert win.s_analysis_combo.currentData() == "tran"
+        assert "Time Domain" in win.s_analysis_combo.currentText()
+        assert win.s_brg_adv_box.isHidden()
+        win.s_brg_adv_btn.setChecked(True)
+        assert not win.s_brg_adv_box.isHidden()
+
+        # Sync Verilog pins from parsed module ports.
+        win.doc.components.append(se.ComponentDef("U1", "VERILOG", "", (260, 0), verilog_path="../rtl/alu_ctrl.v"))
+        win.scene.rebuild()
+        win.scene.clearSelection()
+        win.scene._comp_items["U1"].setSelected(True)
+        assert win.c_io_adv_box.isHidden()
+        win._sync_selected_verilog_pins()
+        u1 = next(c for c in win.doc.components if c.id == "U1")
+        assert [p.name for p in u1.pins] == ["clk", "en", "ready"], u1.pins
+
+        # Non-modal VerilogEditorWindow opens cleanly without blocking.
+        vw = win._open_verilog_window(vfile)
+        assert "alu_ctrl" in vw.port_lbl.text() and "ready" in vw.port_lbl.text()
+        vw.close()
+
+        # Project Hub window opens cleanly and lists tools.
+        hub = app_mod.MixSimWindow()
+        assert "Project Hub" in hub.windowTitle()
+        hub.close()
+
+        # Save all dirty tabs cleanly before closing.
+        assert not win.undo_stack.isClean()
+        assert win._save_all()
+        assert win.undo_stack.isClean()
+        win.close()
+        app.processEvents()
+    print("OK: multi-schematic tabs, Verilog port sync, HDL window, Project Hub & simplified UI")
+
+
+def test_launcher_workspace_view_and_independent_simulations() -> None:
+    import app as app_mod
+    import workspace as ws_mod
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    with tempfile.TemporaryDirectory() as td:
+        parent = Path(td)
+        ws = ws_mod.create_workspace(parent, "hub_ws", se.make_rc_example().to_json_string())
+        s1 = ws.schematics_dir / "main.json"
+        s2 = ws.create_schematic("stage2", se.make_mixed_signal_example().to_json_string())
+        wf = ws.sim_dir / "main.bin"
+        wf.write_bytes(b"")  # placeholder entry for tree listing
+
+        hub = app_mod.MixSimWindow()
+        orig_recents = hub.settings.value("recent_workspaces", [])
+        try:
+            # 1. Banner loaded cleanly when img/banner.png is present.
+            if app_mod.BANNER_IMAGE.exists():
+                assert not hub._banner_pixmap.isNull(), "banner.png failed to load"
+                assert hub.banner_lbl.pixmap() is not None and not hub.banner_lbl.pixmap().isNull()
+
+            # 2. Selecting/opening workspace opens WorkspaceWindow and records it in recents.
+            ws_win = hub._launch_workspace(ws)
+            ws_win.show()
+            assert ws_win.isVisible()
+            assert ws.name in ws_win.windowTitle()
+            assert str(ws.root.resolve()) in hub._recent_workspaces()
+            # Re-launching the same workspace reuses the open window.
+            assert hub._launch_workspace(ws.root) is ws_win
+
+            # Tree lists Schematics, Verilog (RTL), and Waveforms & Results.
+            assert ws_win.tree.topLevelItemCount() == 3
+            assert ws_win.tree.topLevelItem(0).childCount() == 2
+            assert ws_win.tree.topLevelItem(2).childCount() == 1
+
+            # 3. Opening multiple schematics keeps WorkspaceWindow open and spawns independent windows.
+            w1 = ws_win.open_schematic(s1)
+            w2 = ws_win.open_schematic(s2)
+            assert w1 is not w2
+            assert ws_win.isVisible(), "WorkspaceWindow must stay open when viewing schematics"
+            assert ws_win.open_schematic(s1) is w1  # raises existing window
+
+            # Independent simulation work directories & outputs (no clobbering on concurrent runs).
+            p1_sch, p1_work, p1_out = w1._prepare_sim_paths()
+            p2_sch, p2_work, p2_out = w2._prepare_sim_paths()
+            assert p1_sch == s1 and p2_sch == s2
+            assert p1_work != p2_work
+            assert p1_out != p2_out
+            assert p1_work.is_dir() and p2_work.is_dir()
+            # Hidden .work_* dirs do not pollute waveform results list.
+            assert all(not f.name.startswith(".work_") for f in ws.list_sim_results())
+
+            # Unsaved schematic windows also get distinct work directories.
+            u1 = se.SchematicEditorWindow(workspace=ws)
+            u2 = se.SchematicEditorWindow(workspace=ws)
+            _, u1_work, _ = u1._prepare_sim_paths()
+            _, u2_work, _ = u2._prepare_sim_paths()
+            assert u1_work != u2_work
+
+            # Simulation finished signal refreshes WorkspaceWindow automatically.
+            extra_wf = ws.sim_dir / "stage2.bin"
+            extra_wf.write_bytes(b"")
+            w2.simulation_finished.emit(extra_wf)
+            assert ws_win.tree.topLevelItem(2).childCount() == 2
+
+            # Distinct per-window Windows taskbar AppUserModelIDs (banner, workspace, schematic, waveform).
+            if sys.platform == "win32" and app.platformName() != "offscreen":
+                import ctypes
+                from ctypes import POINTER, Structure, byref, c_ubyte, c_uint16, c_uint32, c_uint64, c_void_p, c_wchar_p, cast, windll
+                from ctypes.wintypes import HWND
+                import waveform_viewer as wv_mod
+
+                class _GUID(Structure):
+                    _fields_ = [("Data1", c_uint32), ("Data2", c_uint16), ("Data3", c_uint16), ("Data4", c_ubyte * 8)]
+
+                class _PK(Structure):
+                    _fields_ = [("fmtid", _GUID), ("pid", c_uint32)]
+
+                class _PV(Structure):
+                    _fields_ = [("vt", c_uint16), ("r1", c_uint16), ("r2", c_uint16), ("r3", c_uint16), ("pwszVal", c_wchar_p), ("pad", c_uint64)]
+
+                iid = _GUID(0x886D8EEB, 0x8CF2, 0x4446, (c_ubyte * 8)(0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99))
+                pk = _PK(_GUID(0x9F4C2855, 0x9F79, 0x4B39, (c_ubyte * 8)(0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3)), 5)
+
+                def _read_aumid(widget) -> str:
+                    store = c_void_p()
+                    sh_get = windll.shell32.SHGetPropertyStoreForWindow
+                    sh_get.argtypes = [HWND, c_void_p, POINTER(c_void_p)]
+                    sh_get.restype = ctypes.c_long
+                    assert sh_get(HWND(int(widget.winId())), byref(iid), byref(store)) == 0
+                    vt = cast(store, POINTER(POINTER(c_void_p))).contents
+                    get_v = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(_PK), POINTER(_PV))(vt[5])
+                    rel = ctypes.WINFUNCTYPE(c_uint32, c_void_p)(vt[2])
+                    pv = _PV()
+                    try:
+                        assert get_v(store, byref(pk), byref(pv)) == 0
+                        return pv.pwszVal or ""
+                    finally:
+                        rel(store)
+
+                wf_win = wv_mod.WaveformAnalyzerWindow()
+                try:
+                    ids = [_read_aumid(w) for w in (hub, ws_win, w1, wf_win)]
+                    assert ids == ["mixsim.launcher", "mixsim.workspace", "mixsim.schematic", "mixsim.waveform"], ids
+                finally:
+                    wf_win.close()
+
+            # Clean up windows.
+            for w in (w1, w2, u1, u2, ws_win):
+                w.close()
+        finally:
+            hub.settings.setValue("recent_workspaces", orig_recents)
+            hub.close()
+            app.processEvents()
+    print("OK: banner launcher, persistent workspace view, multi-window independent sim")
+
+
 if __name__ == "__main__":
     test_geometry_and_junctions()
     test_net02_undo_redo_determinism()
@@ -639,5 +1029,8 @@ if __name__ == "__main__":
     test_phase4_symbols_mirror_setup_and_mixed_example()
     test_editor_bug_fixes()
     test_inspector_wire_drag_and_quit_guard()
+    test_drag_optimizations_and_edge_cases()
     test_workspace_and_project_management()
+    test_multitab_verilog_sync_and_hub_ui()
+    test_launcher_workspace_view_and_independent_simulations()
     print("ALL PHASE 4 & 5 CHECKS PASSED")

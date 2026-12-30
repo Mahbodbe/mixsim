@@ -176,7 +176,7 @@ if "%MIXSIM_ROOT:~-1%"=="\" set "MIXSIM_ROOT=%MIXSIM_ROOT:~0,-1%"
 set "PATH=%MIXSIM_ROOT%\bin;%MIXSIM_ROOT%\verilator\bin;%MIXSIM_ROOT%\mingw64\bin;%PATH%"
 if exist "%MIXSIM_ROOT%\share\ngspice\scripts" set "SPICE_SCRIPTS=%MIXSIM_ROOT%\share\ngspice\scripts"
 if exist "%MIXSIM_ROOT%\verilator\share\verilator" set "VERILATOR_ROOT=%MIXSIM_ROOT%\verilator\share\verilator"
-python "%MIXSIM_ROOT%\gui\schematic_editor.py" %*
+python "%MIXSIM_ROOT%\gui\app.py" %*
 '@
     [System.IO.File]::WriteAllText((Join-Path $Stage "MixSim.bat"), $Launcher, (New-Object System.Text.UTF8Encoding $false))
 

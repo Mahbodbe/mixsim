@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 DIST_DIR="${DIST_DIR:-$ROOT/build/dist}"
 APPDIR="$DIST_DIR/MixSim.AppDir"
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-0.1.2}"
 
 cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR" --target mixsim-cli mixsim
@@ -37,7 +37,7 @@ export LD_LIBRARY_PATH="$HERE/usr/lib:${LD_LIBRARY_PATH:-}"
 if [[ -d "$HERE/usr/share/ngspice/scripts" ]]; then
     export SPICE_SCRIPTS="$HERE/usr/share/ngspice/scripts"
 fi
-exec python3 "$HERE/usr/gui/schematic_editor.py" "$@"
+exec python3 "$HERE/usr/gui/app.py" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 

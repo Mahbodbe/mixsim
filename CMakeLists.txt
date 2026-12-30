@@ -153,7 +153,16 @@ install(DIRECTORY gui/ DESTINATION gui
     PATTERN "*.pyc" EXCLUDE
 )
 install(DIRECTORY examples/ DESTINATION examples)
-install(FILES img/mixsim.png img/mixsim.ico DESTINATION img)
+install(FILES
+    img/mixsim.png img/mixsim.ico
+    img/schematic.png img/schematic.ico
+    img/waveform.png img/waveform.ico
+    img/workspace.png img/workspace.ico
+    DESTINATION img
+)
+if(EXISTS "${CMAKE_SOURCE_DIR}/img/banner.png")
+    install(FILES img/banner.png DESTINATION img)
+endif()
 if(WIN32 AND EXISTS "${NGSPICE_SCRIPTS_DIR}")
     install(DIRECTORY "${NGSPICE_SCRIPTS_DIR}/" DESTINATION share/ngspice/scripts)
 endif()
