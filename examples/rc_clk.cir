@@ -1,0 +1,6 @@
+* Sample mixed-signal netlist
+V1 in 0 PULSE(0 3.3 0 1n 1n 500n 1u)
+R1 in out 1k
+C1 out 0 100p
+.tran 10n 5u
+.end
