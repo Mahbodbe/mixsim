@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import math
+import operator
 import os
 import re
 import struct
@@ -397,7 +399,7 @@ def decimate_minmax_np(
         return xs, ys
 
     # Fast O(N) C-level block min/max when sample spacing is nearly uniform (~2-3 ms for 2M pts).
-    stride = count // max_buckets
+    stride = (count + max_buckets - 1) // max_buckets
     if stride >= 2 and count >= 64:
         # Cheap sampled check (every ~count/64 point) avoids scanning 2M diffs.
         step = max(1, count // 64)
@@ -406,25 +408,31 @@ def decimate_minmax_np(
             frac_x = (xs[idx] - xs[0]) / max(1e-30, float(xs[-1] - xs[0]))
             expected = idx / float(count - 1)
             if float(np.max(np.abs(frac_x - expected))) < 0.02:
-                usable = max_buckets * stride
-                y_blocks = ys[:usable].reshape(max_buckets, stride)
+                n_blocks = count // stride
+                usable = n_blocks * stride
+                y_blocks = ys[:usable].reshape(n_blocks, stride)
                 min_vals = y_blocks.min(axis=1)
                 max_vals = y_blocks.max(axis=1)
                 x_rep = 0.5 * (xs[0:usable:stride] + xs[stride - 1 : usable : stride])
-                out_x = np.empty(max_buckets * 2, dtype=np.float64)
-                out_y = np.empty(max_buckets * 2, dtype=np.float64)
-                out_x[0::2] = x_rep
-                out_x[1::2] = x_rep
-                out_y[0::2] = min_vals
-                out_y[1::2] = max_vals
-                # Fold any trailing remainder samples into the last bucket so len <= 2*max_buckets
-                # and tail spikes are never dropped.
-                if usable < count:
+                has_rem = usable < count
+                total_blocks = n_blocks + (1 if has_rem and n_blocks < max_buckets else 0)
+                out_x = np.empty(total_blocks * 2, dtype=np.float64)
+                out_y = np.empty(total_blocks * 2, dtype=np.float64)
+                out_x[0 : n_blocks * 2 : 2] = x_rep
+                out_x[1 : n_blocks * 2 : 2] = x_rep
+                out_y[0 : n_blocks * 2 : 2] = min_vals
+                out_y[1 : n_blocks * 2 : 2] = max_vals
+                if has_rem:
                     ry = ys[usable:]
-                    out_y[-2] = min(float(out_y[-2]), float(ry.min()))
-                    out_y[-1] = max(float(out_y[-1]), float(ry.max()))
-                    x_end_rep = 0.5 * (float(xs[usable - stride]) + float(xs[-1]))
-                    out_x[-2] = out_x[-1] = x_end_rep
+                    rx_mid = 0.5 * (float(xs[usable]) + float(xs[-1]))
+                    if total_blocks > n_blocks:
+                        out_x[-2] = out_x[-1] = rx_mid
+                        out_y[-2] = float(ry.min())
+                        out_y[-1] = float(ry.max())
+                    else:
+                        out_y[-2] = min(float(out_y[-2]), float(ry.min()))
+                        out_y[-1] = max(float(out_y[-1]), float(ry.max()))
+                        out_x[-2] = out_x[-1] = 0.5 * (float(xs[usable - stride]) + float(xs[-1]))
                 return out_x, out_y
 
     # General monotonic non-uniform bucket reduction (exact x-axis buckets).
@@ -557,8 +565,47 @@ def _trapezoid(y: np.ndarray, x: np.ndarray) -> float:
     return float(np.trapezoid(y, x)) if hasattr(np, "trapezoid") else float(np.trapz(y, x))
 
 
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_eval_ast(node: ast.AST, env: dict[str, object]):
+    if isinstance(node, ast.Expression):
+        return _safe_eval_ast(node.body, env)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, complex)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env or callable(env[node.id]):
+            raise ValueError(f"Unknown identifier: {node.id}")
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARYOPS:
+        return _SAFE_UNARYOPS[type(node.op)](_safe_eval_ast(node.operand, env))
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+        return _SAFE_BINOPS[type(node.op)](
+            _safe_eval_ast(node.left, env), _safe_eval_ast(node.right, env)
+        )
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if node.keywords:
+            raise ValueError("Keyword arguments are not supported in expressions")
+        fn = env.get(node.func.id)
+        if not callable(fn):
+            raise ValueError(f"Unknown function: {node.func.id}")
+        args = [_safe_eval_ast(a, env) for a in node.args]
+        return fn(*args)
+    raise ValueError(f"Unsupported expression syntax: {type(node).__name__}")
+
+
 def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarray]:
-    """Evaluate waveform math expression against loaded WaveformData.
+    """Evaluate waveform math expression against loaded WaveformData safely via AST.
 
     Preserves complex values (real + 1j*imag) for .ac sweeps so expressions like
     ``dB20(abs(V(out)))`` and ``phase(V(out))`` produce exact Bode curves.
@@ -572,7 +619,6 @@ def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarra
         return _trapezoid(v, t)
 
     env: dict[str, object] = {
-        "__builtins__": {},
         "pi": math.pi,
         "abs": np.abs,
         "mag": np.abs,
@@ -633,7 +679,11 @@ def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarra
     py_expr = re.sub(r"\b[VvIi]\([^)]+\)", sub_ref, expr)
     py_expr = re.sub(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)(meg|[gkmunpf])(?![A-Za-z0-9_])", sub_si, py_expr, flags=re.IGNORECASE)
     py_expr = py_expr.replace("^", "**")
-    res = eval(py_expr, env, {})  # noqa: S307 - restricted empty builtins
+    try:
+        tree = ast.parse(py_expr, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid expression syntax: {exc.msg}") from None
+    res = _safe_eval_ast(tree, env)
     if isinstance(res, np.ndarray):
         return False, np.asarray(res)
     return True, float(np.real(res))
