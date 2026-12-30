@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
+APP_ICON = ROOT / "img" / ("mixsim.ico" if sys.platform == "win32" else "mixsim.png")
 _CLI_NAME = "mixsim.exe" if sys.platform == "win32" else "mixsim"
 CLI = next(
     (p for p in (ROOT / "bin" / _CLI_NAME, ROOT / "build" / _CLI_NAME) if p.exists()),
@@ -32,6 +34,8 @@ class MixSimWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("mixsim — Mixed-Signal Simulator")
+        if APP_ICON.exists():
+            self.setWindowIcon(QIcon(str(APP_ICON)))
         self.resize(820, 560)
 
         root = QWidget()
@@ -112,7 +116,13 @@ class MixSimWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mixsim.app")
     app = QApplication(sys.argv)
+    if APP_ICON.exists():
+        app.setWindowIcon(QIcon(str(APP_ICON)))
     win = MixSimWindow()
     win.show()
     sys.exit(app.exec())

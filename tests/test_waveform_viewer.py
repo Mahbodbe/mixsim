@@ -132,6 +132,15 @@ def test_gui_smoke() -> None:
     assert win.cursor_table.rowCount() == 3  # 1 analog + 1 bus + 1 clk
     win.radix_combo.setCurrentText("bin")
     assert win.canvas.bus_radix == "bin"
+    win.show()
+    app.processEvents()
+    stable_size = win.canvas.size()
+    stable_lbl_h = win.cursor_lbl.height()
+    for ta, tb in ((0.0, 4e-6), (1.2345e-6, 1.2345e-6), (1.1e-6, 3.9876e-6)):
+        win._update_cursor_table(ta, tb)
+        app.processEvents()
+        assert win.canvas.size() == stable_size, f"canvas resized: {stable_size} -> {win.canvas.size()}"
+        assert win.cursor_lbl.height() == stable_lbl_h, f"cursor_lbl height changed: {stable_lbl_h} -> {win.cursor_lbl.height()}"
     win.close()
     app.processEvents()
     print("OK: WaveformAnalyzerWindow smoke test (buses, radix, cursor table)")

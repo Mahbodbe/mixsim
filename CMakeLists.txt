@@ -86,6 +86,11 @@ target_link_libraries(mixsim-cli PRIVATE mixsim_sim)
 add_executable(mixsim src/main.cpp)
 target_include_directories(mixsim PRIVATE src)
 
+if(WIN32)
+    target_sources(mixsim-cli PRIVATE packaging/mixsim.rc)
+    target_sources(mixsim PRIVATE packaging/mixsim.rc)
+endif()
+
 # Tests
 include(CTest)
 enable_testing()
@@ -148,6 +153,7 @@ install(DIRECTORY gui/ DESTINATION gui
     PATTERN "*.pyc" EXCLUDE
 )
 install(DIRECTORY examples/ DESTINATION examples)
+install(FILES img/mixsim.png img/mixsim.ico DESTINATION img)
 if(WIN32 AND EXISTS "${NGSPICE_SCRIPTS_DIR}")
     install(DIRECTORY "${NGSPICE_SCRIPTS_DIR}/" DESTINATION share/ngspice/scripts)
 endif()

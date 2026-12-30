@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 DIST_DIR="${DIST_DIR:-$ROOT/build/dist}"
 APPDIR="$DIST_DIR/MixSim.AppDir"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.1.1}"
 
 cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR" --target mixsim-cli mixsim
@@ -51,13 +51,10 @@ Icon=mixsim
 Categories=Science;Electronics;Engineering;
 EOF
 
-# Minimal placeholder SVG icon required by appimagetool.
-cat > "$APPDIR/mixsim.svg" <<'EOF'
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="18" fill="#12151a"/>
-  <path d="M16 64h24l10-28 14 56 12-36 10 8h26" fill="none" stroke="#4cc9f0" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
-EOF
+# Application icon for AppImage and desktop integration.
+cp "$ROOT/img/mixsim.png" "$APPDIR/mixsim.png"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+cp "$ROOT/img/mixsim.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/mixsim.png"
 
 if command -v appimagetool >/dev/null 2>&1; then
     appimagetool "$APPDIR" "$DIST_DIR/MixSim-${VERSION}-x86_64.AppImage"

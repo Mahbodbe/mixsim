@@ -17,6 +17,7 @@ from PyQt6.QtGui import (
     QAction,
     QColor,
     QFont,
+    QIcon,
     QPainter,
     QPainterPath,
     QPen,
@@ -35,6 +36,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -1107,6 +1109,8 @@ class WaveformAnalyzerWindow(QMainWindow):
     def __init__(self, initial_file: Optional[str | Path] = None) -> None:
         super().__init__()
         self.setWindowTitle("MixSim Data Display — Waveform Analyzer")
+        if _APP_ICON.exists():
+            self.setWindowIcon(QIcon(str(_APP_ICON)))
         self.resize(1280, 780)
         self.setStyleSheet(DARK_STYLESHEET)
         self.wf: Optional[WaveformData] = None
@@ -1180,8 +1184,9 @@ class WaveformAnalyzerWindow(QMainWindow):
         right_panel = QWidget()
         rv = QVBoxLayout(right_panel)
 
-        self.cursor_lbl = QLabel("A: —   B: —   Δt: —   1/Δt: —")
+        self.cursor_lbl = QLabel("A: —  |  B: —\nΔ: —  |  1/Δ: —")
         self.cursor_lbl.setFont(QFont("Consolas", 9))
+        self.cursor_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         rv.addWidget(self.cursor_lbl)
 
         self.cursor_table = QTableWidget(0, 4)
@@ -1310,7 +1315,8 @@ class WaveformAnalyzerWindow(QMainWindow):
         inv = format_eng(1.0 / abs(dt), "Hz") if dt != 0.0 else "∞"
         u = self.canvas.x_unit
         self.cursor_lbl.setText(
-            f"A: {format_eng(t_a, u)}  |  B: {format_eng(t_b, u)}  |  Δ: {format_eng(dt, u)}  |  1/Δ: {inv}"
+            f"A: {format_eng(t_a, u)}  |  B: {format_eng(t_b, u)}\n"
+            f"Δ: {format_eng(dt, u)}  |  1/Δ: {inv}"
         )
         if not self.wf or not self.wf.scale:
             self.cursor_table.setRowCount(0)
@@ -1392,8 +1398,17 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.canvas.update()
 
 
+_APP_ICON = Path(__file__).resolve().parent.parent / "img" / ("mixsim.ico" if sys.platform == "win32" else "mixsim.png")
+
+
 def main() -> int:
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mixsim.app")
     app = QApplication(sys.argv)
+    if _APP_ICON.exists():
+        app.setWindowIcon(QIcon(str(_APP_ICON)))
     init_file = sys.argv[1] if len(sys.argv) > 1 else None
     win = WaveformAnalyzerWindow(init_file)
     win.show()
