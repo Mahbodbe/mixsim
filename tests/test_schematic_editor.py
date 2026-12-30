@@ -325,7 +325,7 @@ def test_editor_bug_fixes() -> None:
     win.scene.mirror_selection_or_preview()
     assert win.scene._ghost_item.rotation_deg == 90 and win.scene._ghost_item.mirrored is True
     win.scene.set_mode("select")
-    assert win.scene._ghost_item is None and not win.sym_list.selectedItems()
+    assert win.scene._ghost_item is None and win.parts_group.checkedButton() is None
 
     # Bounds contain labels for both ComponentItem and WireItem.
     comp_it = win.scene._comp_items["R1"]
@@ -417,20 +417,16 @@ def test_workspace_and_project_management() -> None:
         renamed = ws.rename_file(sub, "lpf")
         assert renamed.name == "lpf.json" and ws.active_schematic == "schematics/lpf.json"
 
-        # Open workspace inside SchematicEditorWindow & verify tree + persistence.
+        # Open workspace inside SchematicEditorWindow (no embedded workspace tree; Parts dock only).
         win = se.SchematicEditorWindow(ws.root)
         assert win.workspace is not None and win.workspace.name == "demo_proj"
         assert win.current_path is not None and win.current_path.name == "lpf.json"
         assert "[demo_proj]" in win.windowTitle()
-        assert win.proj_tree.topLevelItemCount() == 3
-        assert win.proj_tree.topLevelItem(0).childCount() == 2  # main.json, lpf.json
-        assert win.proj_tree.topLevelItem(1).childCount() == 2  # clk_div.v, helper.sv
+        assert not hasattr(win, "proj_tree") and win.left_dock.windowTitle() == "Parts"
 
         # Delete active schematic -> falls back cleanly to remaining main.json.
         ws.delete_file(renamed)
         assert ws.active_schematic == "schematics/main.json"
-        win._refresh_project_tree()
-        assert win.proj_tree.topLevelItem(0).childCount() == 1
 
         # Re-open from manifest path directly.
         ws2 = ws_mod.open_workspace(ws.manifest_path)
@@ -1093,6 +1089,120 @@ def test_launcher_workspace_view_and_independent_simulations() -> None:
     print("OK: banner launcher, persistent workspace view, multi-window independent sim")
 
 
+def test_ux_labels_wires_parts_zoom_and_sim_setup() -> None:
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # 1. Wire normalization merges collinear straight segments & removes overlaps/duplicate net labels.
+    w_collinear = [
+        se.WireDef("w1", (0, 0), (40, 0), label="2V5"),
+        se.WireDef("w2", (40, 0), (100, 0), label="2V5"),
+    ]
+    norm = se.normalize_wires(w_collinear, {(0, 0), (100, 0)})
+    assert len(norm) == 1 and (norm[0].start, norm[0].end) == ((0, 0), (100, 0)) and norm[0].label == "2V5", norm
+
+    # Overlapping reversed segment deduplicates cleanly.
+    w_ov = [se.WireDef("w1", (0, 0), (80, 0), label="sig"), se.WireDef("w2", (60, 0), (20, 0))]
+    norm_ov = se.normalize_wires(w_ov, {(0, 0), (80, 0)})
+    assert len(norm_ov) == 1 and (norm_ov[0].start, norm_ov[0].end) == ((0, 0), (80, 0)) and norm_ov[0].label == "sig", norm_ov
+
+    # T-junction preserves branch split while suppressing duplicate labels on the same connected net.
+    w_tj = [
+        se.WireDef("w1", (0, 0), (50, 0), label="2V5"),
+        se.WireDef("w2", (50, 0), (100, 0), label="2V5"),
+        se.WireDef("w3", (50, 0), (50, 40)),
+    ]
+    norm_tj = se.normalize_wires(w_tj, {(0, 0), (100, 0), (50, 40)})
+    assert sum(1 for w in norm_tj if w.label == "2V5") == 1, norm_tj
+    canon = se.canonical_wire_labels(w_tj)
+    assert list(canon.values()).count("2V5") == 1, canon
+
+    # 2. EditWireLabelCommand enforces single label per net & undo restores cleanly.
+    dup_doc = se.SchematicDoc(
+        components=[se.ComponentDef("R1", "R", "1k", (0, 0)), se.ComponentDef("R2", "R", "1k", (120, 0))],
+        wires=[
+            se.WireDef("wa", (40, 0), (80, 0), label="2V5"),
+            se.WireDef("wb", (80, 0), (120, 0), label="2V5"),
+        ],
+    )
+    before_dup = dup_doc.to_json_string()
+    stack = QUndoStack()
+    cmd = se.EditWireLabelCommand(dup_doc, "wb", "2V5", lambda: None)
+    stack.push(cmd)
+    assert dup_doc.wires[0].label == "" and dup_doc.wires[1].label == "2V5"
+    stack.undo()
+    assert dup_doc.to_json_string() == before_dup
+
+    # 3. Auto-layout prevents dense label overlaps (dac_out / rec_n1 / R22 / R23 scenario).
+    dense = se.SchematicDoc(
+        components=[
+            se.ComponentDef("R21", "R", "20k", (0, 0), rotation_deg=90),
+            se.ComponentDef("R22", "R", "10k", (40, 0)),
+            se.ComponentDef("R23", "R", "10k", (120, 0)),
+        ],
+        wires=[
+            se.WireDef("wdac", (0, 0), (40, 0), label="dac_out"),
+            se.WireDef("wmid", (80, 0), (100, 0)),
+            se.WireDef("wrec", (100, 0), (120, 0), label="rec_n1"),
+            se.WireDef("wup", (100, 0), (100, -40)),
+        ],
+    )
+    win = se.SchematicEditorWindow()
+    win._replace_doc(dense, None)
+    lbl_rects = [
+        it.mapRectToScene(it._label_rect)
+        for it in (*win.scene._comp_items.values(), *win.scene._wire_items.values())
+        if not it._label_rect.isEmpty()
+    ]
+    for i in range(len(lbl_rects)):
+        for j in range(i + 1, len(lbl_rects)):
+            assert not lbl_rects[i].intersects(lbl_rects[j]), f"Label overlap: {lbl_rects[i]} vs {lbl_rects[j]}"
+    body_rects = [it.mapRectToScene(it._body_rect) for it in win.scene._comp_items.values()]
+    for wid in ("wdac", "wrec"):
+        wr = win.scene._wire_items[wid].mapRectToScene(win.scene._wire_items[wid]._label_rect)
+        for br in body_rects:
+            assert not wr.intersects(br), f"Wire label {wid} overlaps component body: {wr} vs {br}"
+
+    # 4. Dragging a component label moves ONLY label_offset, undoes cleanly, and persists in JSON.
+    r22 = win.scene._comp_items["R22"]
+    r22_pos_before = r22.comp.position
+    lp_scene = r22.mapToScene(r22._label_rect.center())
+    lp0 = QPointF(win.view.mapFromScene(lp_scene))
+    lp1 = QPointF(win.view.mapFromScene(lp_scene + QPointF(20, -15)))
+    for ev in (
+        QMouseEvent(QEvent.Type.MouseButtonPress, lp0, lp0, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseMove, lp1, lp1, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier),
+        QMouseEvent(QEvent.Type.MouseButtonRelease, lp1, lp1, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier),
+    ):
+        QApplication.sendEvent(win.view.viewport(), ev)
+    assert r22.comp.position == r22_pos_before
+    assert r22.comp.label_offset is not None and r22.comp.label_offset != (0, 0)
+    reloaded = se.SchematicDoc.from_json_string(win.doc.to_json_string())
+    assert next(c for c in reloaded.components if c.id == "R22").label_offset == r22.comp.label_offset
+    win.undo_stack.undo()
+    assert next(c for c in win.doc.components if c.id == "R22").label_offset is None
+    assert "label_offset" not in win.doc.to_json_string()
+
+    # 5. Parts search filter, zoom animation, and redesigned simulation setup mode pills.
+    assert len(win._part_buttons) == len(se.builtin_symbols())
+    win.parts_search.setText("diode")
+    assert not win._part_buttons["D"].isHidden() and win._part_buttons["R"].isHidden()
+    win.parts_search.setText("")
+
+    win.view.zoom_step(1.25)
+    assert win.view._zoom_anim.state() == win.view._zoom_anim.State.Running
+    win.view.stop_zoom_animation()
+
+    win._s_mode_btns["ac"].click()
+    assert win.s_analysis_combo.currentData() == "ac"
+    assert not win.s_ac_pts.isHidden() and win.s_tstep_edit.isHidden()
+    win.undo_stack.setClean()
+    win.close()
+    app.processEvents()
+    print("OK: wire normalization, single net label, label drag/layout, Parts UI, zoom anim, sim setup")
+
+
 if __name__ == "__main__":
     test_geometry_and_junctions()
     test_net02_undo_redo_determinism()
@@ -1107,4 +1217,5 @@ if __name__ == "__main__":
     test_multitab_verilog_sync_and_hub_ui()
     test_launcher_workspace_view_and_independent_simulations()
     test_pr_ux_and_diagnostics_fixes()
+    test_ux_labels_wires_parts_zoom_and_sim_setup()
     print("ALL PHASE 4 & 5 CHECKS PASSED")

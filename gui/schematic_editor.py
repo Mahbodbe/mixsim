@@ -19,13 +19,16 @@ from typing import Optional
 
 from PyQt6 import sip
 from PyQt6.QtCore import (
+    QEasingCurve,
     QLineF,
     QPointF,
     QProcess,
     QProcessEnvironment,
     QRectF,
     QSettings,
+    QSize,
     Qt,
+    QVariantAnimation,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -33,11 +36,13 @@ from PyQt6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QFontMetricsF,
     QIcon,
     QPainter,
     QPainterPath,
     QPainterPathStroker,
     QPen,
+    QPixmap,
     QPolygonF,
     QSyntaxHighlighter,
     QTextCharFormat,
@@ -48,6 +53,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -55,11 +61,13 @@ from PyQt6.QtWidgets import (
     QDockWidget,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGraphicsItem,
     QGraphicsLineItem,
     QGraphicsPathItem,
     QGraphicsScene,
     QGraphicsView,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -73,15 +81,14 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSplitter,
+    QSizePolicy,
     QStatusBar,
     QStyle,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QToolBar,
-    QTreeWidget,
-    QTreeWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -249,6 +256,7 @@ class ComponentDef:
     verilog_path: str = ""
     params: dict[str, str] = field(default_factory=dict)
     pins: list[PinDef] = field(default_factory=list)
+    label_offset: Optional[tuple[int, int]] = None
 
     def transform_local(self, lx: int, ly: int) -> tuple[int, int]:
         rx, ry = transform_local_pt(lx, ly, self.rotation_deg, self.mirrored)
@@ -259,7 +267,7 @@ class ComponentDef:
         return (self.position[0] + rx, self.position[1] + ry)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "symbol_id": self.symbol_id,
             "value": self.value,
@@ -272,10 +280,19 @@ class ComponentDef:
             "params": {k: self.params[k] for k in sorted(self.params)},
             "pins": [p.to_dict() for p in self.pins],
         }
+        if self.label_offset and self.label_offset != (0, 0):
+            d["label_offset"] = {"x": int(self.label_offset[0]), "y": int(self.label_offset[1])}
+        return d
 
     @staticmethod
     def from_dict(d: dict) -> ComponentDef:
         pos = d.get("position", {})
+        lo = d.get("label_offset")
+        label_offset = (
+            (int(lo.get("x", 0)), int(lo.get("y", 0)))
+            if isinstance(lo, dict) and (int(lo.get("x", 0)), int(lo.get("y", 0))) != (0, 0)
+            else None
+        )
         return ComponentDef(
             id=d.get("id", ""),
             symbol_id=d.get("symbol_id", ""),
@@ -288,6 +305,7 @@ class ComponentDef:
             verilog_path=d.get("verilog_path", ""),
             params={str(k): str(v) for k, v in d.get("params", {}).items()},
             pins=[PinDef.from_dict(p) for p in d.get("pins", [])],
+            label_offset=label_offset,
         )
 
 
@@ -297,24 +315,35 @@ class WireDef:
     start: tuple[int, int]
     end: tuple[int, int]
     label: str = ""
+    label_offset: Optional[tuple[int, int]] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "start": {"x": self.start[0], "y": self.start[1]},
             "end": {"x": self.end[0], "y": self.end[1]},
             "label": self.label,
         }
+        if self.label_offset and self.label_offset != (0, 0):
+            d["label_offset"] = {"x": int(self.label_offset[0]), "y": int(self.label_offset[1])}
+        return d
 
     @staticmethod
     def from_dict(d: dict) -> WireDef:
         s = d.get("start", {})
         e = d.get("end", {})
+        lo = d.get("label_offset")
+        label_offset = (
+            (int(lo.get("x", 0)), int(lo.get("y", 0)))
+            if isinstance(lo, dict) and (int(lo.get("x", 0)), int(lo.get("y", 0))) != (0, 0)
+            else None
+        )
         return WireDef(
             id=d.get("id", ""),
             start=(int(s.get("x", 0)), int(s.get("y", 0))),
             end=(int(e.get("x", 0)), int(e.get("y", 0))),
             label=d.get("label", ""),
+            label_offset=label_offset,
         )
 
 
@@ -589,6 +618,149 @@ def find_junction_points(doc: SchematicDoc) -> list[tuple[int, int]]:
     segments = [(w.start, w.end) for w in doc.wires]
     pin_points = [c.pin_world_pos(p) for c in doc.components for p in doc.effective_pins(c)]
     return _junction_points_from(segments, pin_points)
+
+
+def compute_wire_net_groups(wires: list[WireDef]) -> dict[str, int]:
+    """Group electrically connected wires (shared endpoints or T-junctions; never bare crossings)."""
+    n = len(wires)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i: int, j: int) -> None:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    by_endpoint: dict[tuple[int, int], int] = {}
+    for i, w in enumerate(wires):
+        for pt in (w.start, w.end):
+            prev = by_endpoint.get(pt)
+            if prev is not None:
+                union(prev, i)
+            else:
+                by_endpoint[pt] = i
+
+    for i, wi in enumerate(wires):
+        for pt in (wi.start, wi.end):
+            for j, wj in enumerate(wires):
+                if i != j and point_strictly_inside(pt, wj.start, wj.end):
+                    union(i, j)
+
+    return {w.id: find(i) for i, w in enumerate(wires)}
+
+
+def canonical_wire_labels(wires: list[WireDef]) -> dict[str, str]:
+    """Return at most one visible label per connected wire net."""
+    groups = compute_wire_net_groups(wires)
+    seen_groups: set[int] = set()
+    result: dict[str, str] = {}
+    for w in wires:
+        if not w.label:
+            result[w.id] = ""
+            continue
+        gid = groups.get(w.id)
+        if gid is not None and gid not in seen_groups:
+            seen_groups.add(gid)
+            result[w.id] = w.label
+        else:
+            result[w.id] = ""
+    return result
+
+
+def normalize_wires(
+    wires: list[WireDef],
+    pin_points: set[tuple[int, int]],
+) -> list[WireDef]:
+    """Deduplicate, merge overlapping/collinear segments, and keep at most one label per net.
+
+    Collinear straight segments touching at a plain pass-through vertex (no pin, no
+    perpendicular branch) are merged into a single WireDef so straight runs never split.
+    """
+    other: list[WireDef] = []
+    horiz: dict[int, list[WireDef]] = {}
+    vert: dict[int, list[WireDef]] = {}
+    zero_labeled: list[WireDef] = []
+
+    for w in wires:
+        if w.start == w.end:
+            if w.label:
+                zero_labeled.append(copy.deepcopy(w))
+            continue
+        if w.start[1] == w.end[1]:
+            horiz.setdefault(w.start[1], []).append(copy.deepcopy(w))
+        elif w.start[0] == w.end[0]:
+            vert.setdefault(w.start[0], []).append(copy.deepcopy(w))
+        else:
+            other.append(copy.deepcopy(w))
+
+    # Merge touching or overlapping collinear intervals into single continuous segments.
+    # Straight rails stay one piece even where a T-junction or ground pin touches mid-span
+    # (connectivity extraction and junction detection handle point_strictly_inside).
+    def _merge_axis(
+        groups: dict[int, list[WireDef]],
+        is_horiz: bool,
+    ) -> list[WireDef]:
+        out: list[WireDef] = []
+        for coord in sorted(groups):
+            intervals: list[tuple[int, int, WireDef]] = []
+            for w in groups[coord]:
+                a, b = (w.start[0], w.end[0]) if is_horiz else (w.start[1], w.end[1])
+                lo, hi = (a, b) if a <= b else (b, a)
+                intervals.append((lo, hi, w))
+            intervals.sort(key=lambda t: (t[0], -(t[1] - t[0])))
+
+            runs: list[tuple[int, int, list[WireDef]]] = []
+            for lo, hi, w in intervals:
+                if runs and lo <= runs[-1][1]:
+                    rlo, rhi, members = runs[-1]
+                    members.append(w)
+                    runs[-1] = (rlo, max(rhi, hi), members)
+                else:
+                    runs.append((lo, hi, [w]))
+
+            for rlo, rhi, members in runs:
+                s_pt = (rlo, coord) if is_horiz else (coord, rlo)
+                e_pt = (rhi, coord) if is_horiz else (coord, rhi)
+                best_m = max(
+                    members,
+                    key=lambda m: abs(m.end[0] - m.start[0]) + abs(m.end[1] - m.start[1]),
+                )
+                lbl_src = next((m for m in members if m.label), None)
+                out.append(
+                    WireDef(
+                        best_m.id,
+                        s_pt,
+                        e_pt,
+                        label=lbl_src.label if lbl_src is not None else "",
+                        label_offset=lbl_src.label_offset if lbl_src is not None else None,
+                    )
+                )
+        return out
+
+    merged = _merge_axis(horiz, True) + _merge_axis(vert, False) + other + zero_labeled
+
+    # Deduplicate IDs globally in case a split id collides with another wire.
+    all_ids: set[str] = set()
+    idx = 1
+    for w in merged:
+        if w.id in all_ids:
+            while f"w{idx}" in all_ids:
+                idx += 1
+            w.id = f"w{idx}"
+        all_ids.add(w.id)
+
+    # Enforce at most one label per connected wire net.
+    canon = canonical_wire_labels(merged)
+    for w in merged:
+        if w.label and not canon.get(w.id):
+            w.label = ""
+            w.label_offset = None
+    return merged
 
 
 def _default_value(symbol_id: str) -> str:
@@ -1123,6 +1295,67 @@ class AddWiresCommand(QUndoCommand):
         self.on_change()
 
 
+class ReplaceWiresCommand(QUndoCommand):
+    """Deterministic undo/redo for wire edits that merge, split, or deduplicate labels."""
+
+    def __init__(
+        self,
+        doc: SchematicDoc,
+        old_wires: list[WireDef],
+        new_wires: list[WireDef],
+        on_change,
+        text: str = "Add wire",
+    ) -> None:
+        super().__init__(text)
+        self.doc = doc
+        self.old_wires = [copy.deepcopy(w) for w in old_wires]
+        self.new_wires = [copy.deepcopy(w) for w in new_wires]
+        self.on_change = on_change
+
+    def redo(self) -> None:
+        self.doc.wires[:] = [copy.deepcopy(w) for w in self.new_wires]
+        self.on_change()
+
+    def undo(self) -> None:
+        self.doc.wires[:] = [copy.deepcopy(w) for w in self.old_wires]
+        self.on_change()
+
+
+class MoveLabelCommand(QUndoCommand):
+    """Undo/redo moving a component or wire net label relative to its owner."""
+
+    def __init__(
+        self,
+        doc: SchematicDoc,
+        kind: str,
+        item_id: str,
+        old_offset: Optional[tuple[int, int]],
+        new_offset: Optional[tuple[int, int]],
+        on_change,
+    ) -> None:
+        super().__init__("Move label")
+        self.doc = doc
+        self.kind = kind
+        self.item_id = item_id
+        self.old_offset = old_offset if old_offset != (0, 0) else None
+        self.new_offset = new_offset if new_offset != (0, 0) else None
+        self.on_change = on_change
+
+    def _apply(self, offset: Optional[tuple[int, int]]) -> None:
+        items = self.doc.components if self.kind == "comp" else self.doc.wires
+        for it in items:
+            if it.id == self.item_id:
+                it.label_offset = offset
+                break
+        self.on_change()
+
+    def redo(self) -> None:
+        self._apply(self.new_offset)
+
+    def undo(self) -> None:
+        self._apply(self.old_offset)
+
+
 class DeleteItemsCommand(QUndoCommand):
     def __init__(self, doc: SchematicDoc, comp_ids: set[str], wire_ids: set[str], on_change) -> None:
         super().__init__("Delete item(s)")
@@ -1168,13 +1401,27 @@ class EditWireLabelCommand(QUndoCommand):
         self.doc, self.new_label, self.on_change = doc, new_label, on_change
         self.index = next(i for i, w in enumerate(doc.wires) if w.id == wire_id)
         self.old_label = doc.wires[self.index].label
+        # Enforce a single label per connected net: clear any other label on the same net.
+        self.cleared: list[tuple[int, str, Optional[tuple[int, int]]]] = []
+        if new_label:
+            groups = compute_wire_net_groups(doc.wires)
+            target_group = groups.get(wire_id)
+            for i, w in enumerate(doc.wires):
+                if i != self.index and w.label and groups.get(w.id) == target_group:
+                    self.cleared.append((i, w.label, w.label_offset))
 
     def redo(self) -> None:
+        for i, _, _ in self.cleared:
+            self.doc.wires[i].label = ""
+            self.doc.wires[i].label_offset = None
         self.doc.wires[self.index].label = self.new_label
         self.on_change()
 
     def undo(self) -> None:
         self.doc.wires[self.index].label = self.old_label
+        for i, old_lbl, old_off in self.cleared:
+            self.doc.wires[i].label = old_lbl
+            self.doc.wires[i].label_offset = old_off
         self.on_change()
 
 
@@ -1323,7 +1570,60 @@ def _draw_symbol(
             p.drawEllipse(pos, 3.0, 3.0)
 
 
+def _measure_text_rect(text: str, font: QFont, pad_x: float = 4.0, pad_y: float = 2.0) -> tuple[float, float]:
+    fm = QFontMetricsF(font)
+    lines = text.split("\n")
+    w = max((fm.horizontalAdvance(ln) for ln in lines), default=0.0) + pad_x * 2.0
+    h = fm.lineSpacing() * len(lines) + pad_y * 2.0
+    return max(20.0, w), max(14.0, h)
+
+
+def _render_symbol_icon(sym: SymbolDef, size: int = 44) -> QIcon:
+    """Render a crisp anti-aliased schematic symbol icon using the shared _draw_symbol routine."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    sid = sym.id
+    pts = [(0.0, 0.0)] + [(float(pin.local_pos[0]), float(pin.local_pos[1])) for pin in sym.pins]
+    if sid in ("V", "I"):
+        pts.extend([(-12.0, 8.0), (12.0, 32.0)])
+    elif sid == "C":
+        pts.extend([(-10.0, 17.0), (10.0, 23.0)])
+    elif sid == "CLK":
+        pts.extend([(-28.0, -10.0), (0.0, 10.0)])
+    elif sid == "GND":
+        pts.extend([(-10.0, 0.0), (10.0, 20.0)])
+    elif sid == "VERILOG":
+        pts.extend([(0.0, 0.0), (60.0, 40.0)])
+    elif sid == "E":
+        pts.extend([(0.0, 2.0), (50.0, 40.0)])
+    elif sid in ("R", "L", "D"):
+        pts.extend([(0.0, -10.0), (40.0, 10.0)])
+    else:
+        pts.extend([(0.0, 0.0), (40.0, 40.0)])
+
+    xs = [q[0] for q in pts]
+    ys = [q[1] for q in pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span = max(max_x - min_x, max_y - min_y, 1.0)
+    scale = (size - 12.0) / span
+    cx, cy = (min_x + max_x) * 0.5, (min_y + max_y) * 0.5
+
+    def pt_fn(x: float, y: float) -> QPointF:
+        return QPointF(size * 0.5 + (x - cx) * scale, size * 0.5 + (y - cy) * scale)
+
+    p.translate(0, 0)
+    _draw_symbol(p, sid, sym.pins, pt_fn, SYM_COLOR, fill_verilog=True, draw_pins=False)
+    p.end()
+    return QIcon(pm)
+
+
 class ComponentItem(QGraphicsItem):
+    _LABEL_FONT = QFont("Consolas", 8)
+
     def __init__(self, doc: SchematicDoc, comp: ComponentDef, highlighted: bool = False) -> None:
         super().__init__()
         self.doc = doc
@@ -1331,7 +1631,8 @@ class ComponentItem(QGraphicsItem):
         self.highlighted = highlighted
         self._pins = doc.effective_pins(comp)
         self._label_text = self._make_label()
-        self._body_rect, self._label_rect, self._bounds = self._compute_geometry()
+        self._label_hovered = False
+        self._body_rect, self._default_label_rect, self._label_rect, self._bounds = self._compute_geometry()
         self.setPos(comp.position[0], comp.position[1])
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
@@ -1357,7 +1658,7 @@ class ComponentItem(QGraphicsItem):
         rx, ry = transform_local_pt(x, y, self.comp.rotation_deg, self.comp.mirrored)
         return QPointF(rx, ry)
 
-    def _compute_geometry(self) -> tuple[QRectF, QRectF, QRectF]:
+    def _compute_geometry(self) -> tuple[QRectF, QRectF, QRectF, QRectF]:
         pts = [self._pt(0, 0)] + [self._pt(p.local_pos[0], p.local_pos[1]) for p in self._pins]
         sid = self.comp.symbol_id
         if sid in ("V", "I"):
@@ -1381,17 +1682,39 @@ class ComponentItem(QGraphicsItem):
         body = QRectF(min(xs) - 8, min(ys) - 8, (max(xs) - min(xs)) + 16, (max(ys) - min(ys)) + 16)
 
         if not self._label_text:
-            return body, QRectF(), body.adjusted(-4, -4, 4, 4)
+            return body, QRectF(), QRectF(), body.adjusted(-4, -4, 4, 4)
 
-        w, h = 110.0, 28.0
+        w, h = _measure_text_rect(self._label_text, self._LABEL_FONT, pad_x=3.0, pad_y=1.5)
         # Put source labels outside on the left, horizontal parts above, other vertical parts on the right.
         if body.width() >= body.height():
-            lbl = QRectF(body.center().x() - w / 2, body.top() - h + 2, w, h)
+            default_lbl = QRectF(body.center().x() - w / 2, body.top() - h - 1, w, h)
         elif sid in ("V", "I"):
-            lbl = QRectF(body.left() - w - 2, body.center().y() - h / 2, w, h)
+            default_lbl = QRectF(body.left() - w - 3, body.center().y() - h / 2, w, h)
         else:
-            lbl = QRectF(body.right() + 2, body.center().y() - h / 2, w, h)
-        return body, lbl, body.united(lbl).adjusted(-4, -4, 4, 4)
+            default_lbl = QRectF(body.right() + 3, body.center().y() - h / 2, w, h)
+        off = self.comp.label_offset
+        lbl = default_lbl.translated(off[0], off[1]) if off else QRectF(default_lbl)
+        return body, default_lbl, lbl, body.united(lbl).adjusted(-4, -4, 4, 4)
+
+    def label_hit_rect(self) -> QRectF:
+        return self._label_rect.adjusted(-2, -2, 2, 2) if self._label_text else QRectF()
+
+    def set_label_rect(self, rect: QRectF) -> None:
+        self.prepareGeometryChange()
+        self._label_rect = QRectF(rect)
+        self._bounds = self._body_rect.united(self._label_rect).adjusted(-4, -4, 4, 4)
+        self.update()
+
+    def set_label_offset(self, offset: Optional[tuple[int, int]]) -> None:
+        if not self._label_text:
+            return
+        ox, oy = offset if offset else (0, 0)
+        self.set_label_rect(self._default_label_rect.translated(ox, oy))
+
+    def set_label_hovered(self, hovered: bool) -> None:
+        if self._label_hovered != hovered:
+            self._label_hovered = hovered
+            self.update()
 
     def boundingRect(self) -> QRectF:  # noqa: N802
         return self._bounds
@@ -1399,6 +1722,8 @@ class ComponentItem(QGraphicsItem):
     def shape(self) -> QPainterPath:
         path = QPainterPath()
         path.addRect(self._body_rect)
+        if self._label_text:
+            path.addRect(self._label_rect.adjusted(-2, -2, 2, 2))
         return path
 
     def paint(self, p: QPainter, opt, _widget=None) -> None:  # noqa: N802
@@ -1419,7 +1744,7 @@ class ComponentItem(QGraphicsItem):
             p.setPen(QPen(QColor(255, 209, 102, 110), 1.0, Qt.PenStyle.DotLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(self._body_rect.adjusted(2, 2, -2, -2))
-        elif hovered:
+        elif hovered and not self._label_hovered:
             p.setPen(QPen(QColor(86, 207, 225, 110), 1.0, Qt.PenStyle.DotLine))
             p.setBrush(QBrush(QColor(86, 207, 225, 18)))
             p.drawRoundedRect(self._body_rect.adjusted(2, 2, -2, -2), 4, 4)
@@ -1427,15 +1752,13 @@ class ComponentItem(QGraphicsItem):
         _draw_symbol(p, self.comp.symbol_id, self._pins, self._pt, color)
 
         if self._label_text:
-            p.setFont(QFont("Consolas", 8))
+            if self._label_hovered:
+                p.setPen(QPen(QColor(255, 209, 102, 170), 1.0, Qt.PenStyle.DashLine))
+                p.setBrush(QBrush(QColor(255, 209, 102, 22)))
+                p.drawRoundedRect(self._label_rect.adjusted(-1, -1, 1, 1), 3, 3)
+            p.setFont(self._LABEL_FONT)
             p.setPen(color)
-            if self._body_rect.width() >= self._body_rect.height():
-                align = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
-            elif self.comp.symbol_id in ("V", "I"):
-                align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            else:
-                align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-            p.drawText(self._label_rect, align, self._label_text)
+            p.drawText(self._label_rect, Qt.AlignmentFlag.AlignCenter, self._label_text)
 
     def itemChange(self, change, value):  # noqa: N802
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and isinstance(value, QPointF):
@@ -1445,10 +1768,20 @@ class ComponentItem(QGraphicsItem):
 
 
 class WireItem(QGraphicsLineItem):
-    def __init__(self, wire: WireDef) -> None:
+    _LABEL_FONT = QFont("Consolas", 8, QFont.Weight.Bold)
+
+    def __init__(self, wire: WireDef, display_label: Optional[str] = None) -> None:
         super().__init__(QLineF(wire.start[0], wire.start[1], wire.end[0], wire.end[1]))
         self.wire = wire
-        self._label_rect = self._compute_label_rect()
+        self._display_label = wire.label if display_label is None else display_label
+        self._label_hovered = False
+        self._default_label_rect = self._compute_default_label_rect()
+        off = wire.label_offset
+        self._label_rect = (
+            self._default_label_rect.translated(off[0], off[1])
+            if (self._display_label and off)
+            else QRectF(self._default_label_rect)
+        )
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -1459,14 +1792,57 @@ class WireItem(QGraphicsLineItem):
 
     def setLine(self, *args) -> None:  # noqa: N802
         super().setLine(*args)
-        self._label_rect = self._compute_label_rect()
+        self._default_label_rect = self._compute_default_label_rect()
+        if self._display_label:
+            off = self.wire.label_offset
+            self._label_rect = (
+                self._default_label_rect.translated(off[0], off[1])
+                if off
+                else QRectF(self._default_label_rect)
+            )
+        else:
+            self._label_rect = QRectF()
 
-    def _compute_label_rect(self) -> QRectF:
-        if not self.wire.label:
+    def _compute_default_label_rect(self) -> QRectF:
+        if not self._display_label:
             return QRectF()
-        mid = self.line().center()
-        w = max(24.0, len(self.wire.label) * 7.2 + 8.0)
-        return QRectF(mid.x() + 3, mid.y() - 18, w, 15)
+        ln = self.line()
+        mid = ln.center()
+        w, h = _measure_text_rect(self._display_label, self._LABEL_FONT, pad_x=4.0, pad_y=1.5)
+        if abs(ln.dx()) >= abs(ln.dy()):
+            return QRectF(mid.x() - w / 2.0, mid.y() - h - 4.0, w, h)
+        return QRectF(mid.x() + 5.0, mid.y() - h / 2.0, w, h)
+
+    def set_display_label(self, text: str) -> None:
+        self.prepareGeometryChange()
+        self._display_label = text
+        self._default_label_rect = self._compute_default_label_rect()
+        off = self.wire.label_offset
+        self._label_rect = (
+            self._default_label_rect.translated(off[0], off[1])
+            if (text and off)
+            else QRectF(self._default_label_rect)
+        )
+        self.update()
+
+    def label_hit_rect(self) -> QRectF:
+        return self._label_rect.adjusted(-2, -2, 2, 2) if self._display_label else QRectF()
+
+    def set_label_rect(self, rect: QRectF) -> None:
+        self.prepareGeometryChange()
+        self._label_rect = QRectF(rect)
+        self.update()
+
+    def set_label_offset(self, offset: Optional[tuple[int, int]]) -> None:
+        if not self._display_label:
+            return
+        ox, oy = offset if offset else (0, 0)
+        self.set_label_rect(self._default_label_rect.translated(ox, oy))
+
+    def set_label_hovered(self, hovered: bool) -> None:
+        if self._label_hovered != hovered:
+            self._label_hovered = hovered
+            self.update()
 
     def itemChange(self, change, value):  # noqa: N802
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and isinstance(value, QPointF):
@@ -1476,7 +1852,7 @@ class WireItem(QGraphicsLineItem):
 
     def boundingRect(self) -> QRectF:  # noqa: N802
         base = super().boundingRect().adjusted(-5, -5, 5, 5)
-        return base.united(self._label_rect.adjusted(-2, -2, 2, 2)) if self.wire.label else base
+        return base.united(self._label_rect.adjusted(-2, -2, 2, 2)) if self._display_label else base
 
     def shape(self) -> QPainterPath:
         sp = QPainterPath()
@@ -1485,8 +1861,8 @@ class WireItem(QGraphicsLineItem):
         stroker = QPainterPathStroker()
         stroker.setWidth(10.0)
         path = stroker.createStroke(sp)
-        if self.wire.label:
-            path.addRect(self._label_rect)
+        if self._display_label:
+            path.addRect(self._label_rect.adjusted(-2, -2, 2, 2))
         return path
 
     def paint(self, p: QPainter, opt, _widget=None) -> None:  # noqa: N802
@@ -1498,17 +1874,27 @@ class WireItem(QGraphicsLineItem):
             and sc.mode == "select"
         )
         selected = self.isSelected()
-        col = WIRE_SELECTED if selected else (QColor("#9be7f5") if hovered else WIRE_COLOR)
-        width = 2.4 if selected else (2.4 if hovered else 1.8)
+        col = WIRE_SELECTED if selected else (QColor("#9be7f5") if (hovered and not self._label_hovered) else WIRE_COLOR)
+        width = 2.4 if (selected or (hovered and not self._label_hovered)) else 1.8
         p.setPen(QPen(col, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(self.line())
-        if self.wire.label:
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(14, 17, 22, 210)))
-            p.drawRoundedRect(self._label_rect, 2, 2)
-            p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        if selected:
+            p.setBrush(QBrush(WIRE_SELECTED))
+            p.setPen(QPen(BG_CANVAS, 0.8))
+            for pt in (self.line().p1(), self.line().p2()):
+                p.drawRect(QRectF(pt.x() - 2.5, pt.y() - 2.5, 5.0, 5.0))
+        if self._display_label:
+            border_pen = (
+                QPen(QColor(255, 209, 102, 190), 1.0, Qt.PenStyle.DashLine)
+                if self._label_hovered
+                else Qt.PenStyle.NoPen
+            )
+            p.setPen(border_pen)
+            p.setBrush(QBrush(QColor(14, 17, 22, 225)))
+            p.drawRoundedRect(self._label_rect, 3, 3)
+            p.setFont(self._LABEL_FONT)
             p.setPen(QColor("#ffd166"))
-            p.drawText(self._label_rect, Qt.AlignmentFlag.AlignCenter, self.wire.label)
+            p.drawText(self._label_rect, Qt.AlignmentFlag.AlignCenter, self._display_label)
 
 
 class _GhostSymbolItem(QGraphicsItem):
@@ -1556,6 +1942,7 @@ class SchematicScene(QGraphicsScene):
         self.place_mirrored = False
         self.wire_start: Optional[tuple[int, int]] = None
         self.wire_horizontal_first = True
+        self._wire_orient_locked = False
         self.error_comp_ids: set[str] = set()
         self._comp_items: dict[str, ComponentItem] = {}
         self._wire_items: dict[str, WireItem] = {}
@@ -1572,6 +1959,9 @@ class SchematicScene(QGraphicsScene):
         self._last_drag_delta: Optional[tuple[int, int]] = None
         self._active_wire_lines: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
         self._saved_junctions: Optional[list[tuple[int, int]]] = None
+        self._label_drag: Optional[tuple[str, str, Optional[tuple[int, int]], QRectF, QPointF]] = None
+        self._label_drag_last_offset: Optional[tuple[int, int]] = None
+        self._hovered_label_item: Optional[QGraphicsItem] = None
         self._stub_preview = QGraphicsPathItem()
         self._stub_preview.setPen(QPen(WIRE_COLOR, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         self._stub_preview.setZValue(1)
@@ -1605,6 +1995,22 @@ class SchematicScene(QGraphicsScene):
             self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
         self._clear_stub_preview()
 
+    def _clear_hovered_label(self) -> None:
+        if self._hovered_label_item is not None:
+            if self._hovered_label_item.scene() is self:
+                self._hovered_label_item.set_label_hovered(False)  # type: ignore[attr-defined]
+            self._hovered_label_item = None
+
+    def _hit_label_item(self, scene_pos: QPointF) -> Optional[tuple[str, str, QGraphicsItem]]:
+        # Check wires first (net labels draw on top of short wires), then components.
+        for it in self._wire_items.values():
+            if it._display_label and it.label_hit_rect().contains(it.mapFromScene(scene_pos)):
+                return ("wire", it.wire.id, it)
+        for it in self._comp_items.values():
+            if it._label_text and it.label_hit_rect().contains(it.mapFromScene(scene_pos)):
+                return ("comp", it.comp.id, it)
+        return None
+
     def _reset_drag_state(self) -> None:
         self._drag_starts.clear()
         self._wire_drag_starts.clear()
@@ -1612,8 +2018,19 @@ class SchematicScene(QGraphicsScene):
         self._last_drag_delta = None
         self._active_wire_lines.clear()
         self._saved_junctions = None
+        self._label_drag = None
+        self._label_drag_last_offset = None
 
     def cancel_active_drag(self) -> None:
+        if self._label_drag is not None:
+            kind, item_id, old_off, old_rect, _ = self._label_drag
+            it = self._comp_items.get(item_id) if kind == "comp" else self._wire_items.get(item_id)
+            if it is not None:
+                it.set_label_rect(old_rect)
+            self._reset_drag_state()
+            if self.mode == "select":
+                self._set_view_cursor(Qt.CursorShape.ArrowCursor)
+            return
         if not self._drag_starts and not self._wire_drag_starts:
             return
         for cid, old_pos in self._drag_starts.items():
@@ -1636,10 +2053,12 @@ class SchematicScene(QGraphicsScene):
         self.place_rotation = 0
         self.place_mirrored = False
         self.wire_start = None
+        self._wire_orient_locked = False
+        self._clear_hovered_label()
         self._reset_drag_state()
         self._clear_preview()
         if mode == "wire":
-            self.status_hint.emit("Wire mode: click pin/grid to route | Tab/Space: flip bend | Right-click/Esc: select")
+            self.status_hint.emit("Wire mode: click pin/grid to route | Tab/Space: flip bend | Double-click/Right-click/Esc: done")
         elif mode == "place" and symbol_id:
             self._update_place_preview(self._last_cursor_pt)
             self.status_hint.emit(f"Place {symbol_id}: click to drop | R: rotate | M: mirror | Right-click/Esc: cancel")
@@ -1688,11 +2107,117 @@ class SchematicScene(QGraphicsScene):
             if self._preview_path.scene() is self:
                 self.removeItem(self._preview_path)
             return
+        if not self._wire_orient_locked:
+            dx = abs(cur_pt[0] - self.wire_start[0])
+            dy = abs(cur_pt[1] - self.wire_start[1])
+            if dx != dy:
+                self.wire_horizontal_first = dx >= dy
         path = QPainterPath()
         for a, b in manhattan_segments(self.wire_start, cur_pt, self.wire_horizontal_first):
             path.moveTo(a[0], a[1])
             path.lineTo(b[0], b[1])
         self._show_wire_preview(path)
+
+    def _layout_labels(self) -> None:
+        """Auto-place component and wire net labels without overlapping symbols or each other."""
+        pad = 2.0
+        obstacles: list[QRectF] = [
+            it.mapRectToScene(it._body_rect).adjusted(-pad, -pad, pad, pad)
+            for it in self._comp_items.values()
+        ]
+        placed: list[QRectF] = []
+
+        def _overlap_area(r: QRectF, rects: list[QRectF]) -> float:
+            total = 0.0
+            for o in rects:
+                ix = r.intersected(o)
+                if not ix.isEmpty():
+                    total += ix.width() * ix.height()
+            return total
+
+        def _pick_best(candidates: list[QRectF]) -> QRectF:
+            best_r = candidates[0]
+            best_cost = float("inf")
+            for idx, cand in enumerate(candidates):
+                cp = cand.adjusted(-1.5, -1.5, 1.5, 1.5)
+                obs_ov = _overlap_area(cp, obstacles)
+                lbl_ov = _overlap_area(cp, placed)
+                if obs_ov == 0.0 and lbl_ov == 0.0:
+                    return cand
+                # Strongly penalize label-on-label and label-on-symbol overlaps; prefer earlier candidates.
+                cost = lbl_ov * 4.0 + obs_ov * 2.0 + idx * 0.5
+                if cost < best_cost:
+                    best_cost = cost
+                    best_r = cand
+            return best_r
+
+        # 1. Respect user-dragged labels first so auto-placed neighbors dodge them.
+        for it in self._comp_items.values():
+            if it._label_text and it.comp.label_offset:
+                placed.append(it.mapRectToScene(it._label_rect))
+        for it in self._wire_items.values():
+            if it._display_label and it.wire.label_offset:
+                placed.append(it.mapRectToScene(it._label_rect))
+
+        # 2. Auto-place component labels.
+        for it in self._comp_items.values():
+            if not it._label_text or it.comp.label_offset:
+                continue
+            body_s = it.mapRectToScene(it._body_rect)
+            base_s = it.mapRectToScene(it._default_label_rect)
+            w, h = base_s.width(), base_s.height()
+            candidates = [
+                base_s,
+                QRectF(body_s.center().x() - w / 2, body_s.top() - h - 2, w, h),
+                QRectF(body_s.center().x() - w / 2, body_s.bottom() + 2, w, h),
+                QRectF(body_s.right() + 3, body_s.center().y() - h / 2, w, h),
+                QRectF(body_s.left() - w - 3, body_s.center().y() - h / 2, w, h),
+                QRectF(body_s.center().x() - w / 2, body_s.top() - h * 2 - 4, w, h),
+                QRectF(body_s.center().x() - w / 2, body_s.bottom() + h + 4, w, h),
+            ]
+            chosen = _pick_best(candidates)
+            it.set_label_rect(it.mapRectFromScene(chosen))
+            placed.append(chosen)
+
+        # 3. Auto-place canonical wire net labels (deduplicated per connected net).
+        for it in self._wire_items.values():
+            if not it._display_label or it.wire.label_offset:
+                continue
+            ln = it.line()
+            p1, p2 = it.mapToScene(ln.p1()), it.mapToScene(ln.p2())
+            mid = QPointF((p1.x() + p2.x()) * 0.5, (p1.y() + p2.y()) * 0.5)
+            base_s = it.mapRectToScene(it._default_label_rect)
+            w, h = base_s.width(), base_s.height()
+            is_h = abs(ln.dx()) >= abs(ln.dy())
+            if is_h:
+                span = max(0.0, abs(p2.x() - p1.x()) - w)
+                dx_off = min(20.0, span * 0.35)
+                candidates = [
+                    QRectF(mid.x() - w / 2, mid.y() - h - 4, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() + 4, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() - h - 18, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() + 18, w, h),
+                    QRectF(mid.x() - w / 2 - dx_off, mid.y() - h - 4, w, h),
+                    QRectF(mid.x() - w / 2 + dx_off, mid.y() - h - 4, w, h),
+                    QRectF(mid.x() - w / 2 - dx_off, mid.y() + 4, w, h),
+                    QRectF(mid.x() - w / 2 + dx_off, mid.y() + 4, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() - h - 32, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() + 32, w, h),
+                ]
+            else:
+                candidates = [
+                    QRectF(mid.x() + 5, mid.y() - h / 2, w, h),
+                    QRectF(mid.x() - w - 5, mid.y() - h / 2, w, h),
+                    QRectF(mid.x() + 5, mid.y() - h - 6, w, h),
+                    QRectF(mid.x() - w - 5, mid.y() - h - 6, w, h),
+                    QRectF(mid.x() + 5, mid.y() + 6, w, h),
+                    QRectF(mid.x() - w - 5, mid.y() + 6, w, h),
+                    QRectF(mid.x() + 18, mid.y() - h / 2, w, h),
+                    QRectF(mid.x() - w - 18, mid.y() - h / 2, w, h),
+                ]
+            chosen = _pick_best(candidates)
+            it.set_label_rect(it.mapRectFromScene(chosen))
+            placed.append(chosen)
 
     def rebuild(
         self,
@@ -1707,6 +2232,7 @@ class SchematicScene(QGraphicsScene):
             set(select_wires) if select_wires is not None
             else {it.wire.id for it in self.selectedItems() if isinstance(it, WireItem)}
         )
+        self._clear_hovered_label()
         self._reset_drag_state()
         self._clear_preview()
         self.blockSignals(True)
@@ -1714,8 +2240,9 @@ class SchematicScene(QGraphicsScene):
         self._comp_items.clear()
         self._wire_items.clear()
 
+        canon_labels = canonical_wire_labels(self.doc.wires)
         for w in self.doc.wires:
-            item = WireItem(w)
+            item = WireItem(w, display_label=canon_labels.get(w.id, ""))
             self.addItem(item)
             self._wire_items[w.id] = item
             if w.id in sel_wires:
@@ -1728,6 +2255,7 @@ class SchematicScene(QGraphicsScene):
             if c.id in sel_comps:
                 item.setSelected(True)
 
+        self._layout_labels()
         self._junctions = find_junction_points(self.doc)
         if self.mode == "place" and self.place_symbol_id:
             self._update_place_preview(self._last_cursor_pt)
@@ -1803,24 +2331,39 @@ class SchematicScene(QGraphicsScene):
     def _hit_wire_point(self, pt: tuple[int, int]) -> bool:
         return any(point_on_segment(pt, w.start, w.end) for w in self.doc.wires)
 
+    def _pin_point_set(self) -> set[tuple[int, int]]:
+        return {c.pin_world_pos(p) for c in self.doc.components for p in self.doc.effective_pins(c)}
+
+    def _is_segment_covered(self, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return any(
+            point_on_segment(a, w.start, w.end) and point_on_segment(b, w.start, w.end)
+            for w in self.doc.wires
+        )
+
     def _commit_wire_to(self, end_pt: tuple[int, int], terminate: bool) -> None:
         if self.wire_start is None:
             return
-        existing = {(min(w.start, w.end), max(w.start, w.end)) for w in self.doc.wires}
         segs = [
-            (a, b) for a, b in manhattan_segments(self.wire_start, end_pt, self.wire_horizontal_first)
-            if (min(a, b), max(a, b)) not in existing
+            (a, b)
+            for a, b in manhattan_segments(self.wire_start, end_pt, self.wire_horizontal_first)
+            if not self._is_segment_covered(a, b)
         ]
         if segs:
-            used = {w.id for w in self.doc.wires}
-            new_wires: list[WireDef] = []
+            old_wires = [copy.deepcopy(w) for w in self.doc.wires]
+            used = {w.id for w in old_wires}
+            added: list[WireDef] = []
             idx = 1
             for a, b in segs:
                 while f"w{idx}" in used:
                     idx += 1
                 used.add(f"w{idx}")
-                new_wires.append(WireDef(f"w{idx}", a, b))
-            self.undo_stack.push(AddWiresCommand(self.doc, new_wires, self.rebuild))
+                added.append(WireDef(f"w{idx}", a, b))
+            new_wires = normalize_wires([*old_wires, *added], self._pin_point_set())
+            if new_wires != old_wires:
+                self.undo_stack.push(
+                    ReplaceWiresCommand(self.doc, old_wires, new_wires, self.rebuild, text="Add wire")
+                )
+        self._wire_orient_locked = False
         if terminate:
             self.wire_start = None
             self._update_wire_preview(end_pt)
@@ -1831,6 +2374,7 @@ class SchematicScene(QGraphicsScene):
     def cancel_right_click(self) -> None:
         if self.mode == "wire" and self.wire_start is not None:
             self.wire_start = None
+            self._wire_orient_locked = False
             self._update_wire_preview(self._last_cursor_pt)
         elif self.mode != "select":
             self.set_mode("select")
@@ -1890,6 +2434,25 @@ class SchematicScene(QGraphicsScene):
                 else:
                     hit_target = (pin_pt is not None) or self._hit_wire_point(gpt)
                     self._commit_wire_to(gpt, terminate=hit_target)
+                event.accept()
+                return
+
+            # Select mode: allow dragging labels independently from their component/wire.
+            label_hit = self._hit_label_item(pos)
+            if label_hit is not None:
+                kind, item_id, it = label_hit
+                self.clearSelection()
+                it.setSelected(True)
+                owner = (
+                    next((c for c in self.doc.components if c.id == item_id), None)
+                    if kind == "comp"
+                    else next((w for w in self.doc.wires if w.id == item_id), None)
+                )
+                old_off = owner.label_offset if owner is not None else None
+                old_rect = QRectF(it._label_rect)  # type: ignore[attr-defined]
+                self._label_drag = (kind, item_id, old_off, old_rect, pos)
+                self._label_drag_last_offset = old_off
+                self._set_view_cursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept()
                 return
 
@@ -2041,6 +2604,21 @@ class SchematicScene(QGraphicsScene):
                 self._update_place_preview(gpt)
                 event.accept()
                 return
+        if self._label_drag is not None:
+            kind, item_id, _old_off, old_rect, press_pos = self._label_drag
+            it = self._comp_items.get(item_id) if kind == "comp" else self._wire_items.get(item_id)
+            if it is not None:
+                # Snap label offset to a half-grid (5 units) for smooth, clean placement.
+                step = max(1, GRID // 2)
+                dx = int(round((pos.x() - press_pos.x()) / step)) * step
+                dy = int(round((pos.y() - press_pos.y()) / step)) * step
+                new_rect = old_rect.translated(dx, dy)
+                it.set_label_rect(new_rect)  # type: ignore[attr-defined]
+                base_rect = it._default_label_rect  # type: ignore[attr-defined]
+                new_off = (int(round(new_rect.x() - base_rect.x())), int(round(new_rect.y() - base_rect.y())))
+                self._label_drag_last_offset = new_off if new_off != (0, 0) else None
+            event.accept()
+            return
         if self._drag_press_pos is not None and (self._drag_starts or self._wire_drag_starts):
             dx, dy = snap_pt(pos.x() - self._drag_press_pos[0], pos.y() - self._drag_press_pos[1])
             dx, dy = self._constrain_drag_delta(dx, dy)
@@ -2051,6 +2629,16 @@ class SchematicScene(QGraphicsScene):
             return
         super().mouseMoveEvent(event)
         if self.mode == "select" and event.buttons() == Qt.MouseButton.NoButton:
+            label_hit = self._hit_label_item(pos)
+            if label_hit is not None:
+                it = label_hit[2]
+                if self._hovered_label_item is not it:
+                    self._clear_hovered_label()
+                    self._hovered_label_item = it
+                    it.set_label_hovered(True)  # type: ignore[attr-defined]
+                self._set_view_cursor(Qt.CursorShape.SizeAllCursor)
+                return
+            self._clear_hovered_label()
             transform = self.views()[0].transform() if self.views() else QTransform()
             hit = self.itemAt(pos, transform)
             if hit is None:
@@ -2062,6 +2650,21 @@ class SchematicScene(QGraphicsScene):
             )
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._label_drag is not None:
+            kind, item_id, old_off, _old_rect, _press_pos = self._label_drag
+            new_off = self._label_drag_last_offset
+            self._reset_drag_state()
+            if self.mode == "select":
+                label_hit = self._hit_label_item(event.scenePos())
+                self._set_view_cursor(
+                    Qt.CursorShape.SizeAllCursor if label_hit is not None else Qt.CursorShape.ArrowCursor
+                )
+            if new_off != old_off:
+                self.undo_stack.push(
+                    MoveLabelCommand(self.doc, kind, item_id, old_off, new_off, self.rebuild)
+                )
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
         if event.button() == Qt.MouseButton.LeftButton and (self._drag_starts or self._wire_drag_starts):
             dx, dy = self._last_drag_delta or (0, 0)
@@ -2138,6 +2741,12 @@ class SchematicScene(QGraphicsScene):
                 )
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if self.mode == "wire":
+            self.wire_start = None
+            self._wire_orient_locked = False
+            self._update_wire_preview(self._last_cursor_pt)
+            event.accept()
+            return
         transform = self.views()[0].transform() if self.views() else QTransform()
         item = self.itemAt(event.scenePos(), transform)
         if item is not None:
@@ -2146,8 +2755,19 @@ class SchematicScene(QGraphicsScene):
 
     def flip_wire_bend(self) -> None:
         self.wire_horizontal_first = not self.wire_horizontal_first
+        self._wire_orient_locked = True
         if self.mode == "wire" and self.wire_start is not None:
             self._update_wire_preview(self._last_cursor_pt)
+
+    def reset_label_position(self, item) -> None:
+        if isinstance(item, ComponentItem) and item.comp.label_offset:
+            self.undo_stack.push(
+                MoveLabelCommand(self.doc, "comp", item.comp.id, item.comp.label_offset, None, self.rebuild)
+            )
+        elif isinstance(item, WireItem) and item.wire.label_offset:
+            self.undo_stack.push(
+                MoveLabelCommand(self.doc, "wire", item.wire.id, item.wire.label_offset, None, self.rebuild)
+            )
 
     def rotate_selection_or_preview(self, delta: int = 90) -> None:
         if self.mode == "place":
@@ -2224,9 +2844,75 @@ class SchematicView(QGraphicsView):
         self._panning = False
         self._pan_origin = QPointF()
         self._pan_start = QPointF()
+        self._zoom_target_scale = 1.6
+        self._zoom_start_scale = 1.6
+        self._zoom_start_center = QPointF(80, 60)
+        self._zoom_target_center: Optional[QPointF] = None
+        self._zoom_anchor_view: Optional[QPointF] = None
+        self._zoom_anchor_scene: Optional[QPointF] = None
+        self._zoom_anim = QVariantAnimation(self)
+        self._zoom_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._zoom_anim.valueChanged.connect(self._on_zoom_anim_step)
         self.centerOn(80, 60)
         self.scale(1.6, 1.6)
         scene.mode_changed.connect(self._sync_mode_cursor)
+
+    def stop_zoom_animation(self) -> None:
+        if self._zoom_anim.state() == QVariantAnimation.State.Running:
+            self._zoom_anim.stop()
+        self._zoom_target_scale = float(self.transform().m11())
+        self._zoom_target_center = None
+        self._zoom_anchor_view = None
+        self._zoom_anchor_scene = None
+
+    def resetTransform(self) -> None:  # noqa: N802
+        self.stop_zoom_animation()
+        super().resetTransform()
+
+    def _on_zoom_anim_step(self, value) -> None:
+        t = float(value)
+        s = self._zoom_start_scale + (self._zoom_target_scale - self._zoom_start_scale) * t
+        s = max(0.2, min(10.0, s))
+        prev_anchor = self.transformationAnchor()
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setTransform(QTransform.fromScale(s, s))
+        if self._zoom_target_center is not None:
+            cx = self._zoom_start_center.x() + (self._zoom_target_center.x() - self._zoom_start_center.x()) * t
+            cy = self._zoom_start_center.y() + (self._zoom_target_center.y() - self._zoom_start_center.y()) * t
+            self.centerOn(cx, cy)
+        elif self._zoom_anchor_view is not None and self._zoom_anchor_scene is not None:
+            cur_scene_pt = self.mapToScene(self._zoom_anchor_view.toPoint())
+            delta = cur_scene_pt - self._zoom_anchor_scene
+            cur_center = self.mapToScene(self.viewport().rect().center())
+            self.centerOn(cur_center - delta)
+        self.setTransformationAnchor(prev_anchor)
+
+    def _animate_zoom_to(
+        self,
+        target_scale: float,
+        view_anchor: Optional[QPointF] = None,
+        target_center: Optional[QPointF] = None,
+        duration_ms: int = 140,
+    ) -> None:
+        cur_scale = float(self.transform().m11())
+        target_scale = max(0.2, min(10.0, target_scale))
+        if abs(target_scale - cur_scale) < 1e-4 and target_center is None:
+            return
+        self._zoom_anim.stop()
+        self._zoom_start_scale = cur_scale
+        self._zoom_target_scale = target_scale
+        self._zoom_start_center = self.mapToScene(self.viewport().rect().center())
+        self._zoom_target_center = target_center
+        if target_center is None and view_anchor is not None:
+            self._zoom_anchor_view = QPointF(view_anchor)
+            self._zoom_anchor_scene = self.mapToScene(view_anchor.toPoint())
+        else:
+            self._zoom_anchor_view = None
+            self._zoom_anchor_scene = None
+        self._zoom_anim.setDuration(duration_ms)
+        self._zoom_anim.setStartValue(0.0)
+        self._zoom_anim.setEndValue(1.0)
+        self._zoom_anim.start()
 
     def _sync_mode_cursor(self, mode: str, _symbol_id: str) -> None:
         if mode in ("wire", "place"):
@@ -2252,18 +2938,31 @@ class SchematicView(QGraphicsView):
         super().focusOutEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
-        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
-        cur = self.transform().m11()
-        if 0.2 <= cur * factor <= 10.0:
-            self.scale(factor, factor)
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return
+        step = 1.18 if delta_y > 0 else 1.0 / 1.18
+        base = (
+            self._zoom_target_scale
+            if self._zoom_anim.state() == QVariantAnimation.State.Running
+            else float(self.transform().m11())
+        )
+        target = max(0.2, min(10.0, base * step))
+        self._animate_zoom_to(target, view_anchor=event.position(), duration_ms=130)
 
     def zoom_step(self, factor: float) -> None:
-        cur = self.transform().m11()
-        if 0.2 <= cur * factor <= 10.0:
-            self.scale(factor, factor)
+        base = (
+            self._zoom_target_scale
+            if self._zoom_anim.state() == QVariantAnimation.State.Running
+            else float(self.transform().m11())
+        )
+        target = max(0.2, min(10.0, base * factor))
+        center_v = QPointF(self.viewport().rect().center())
+        self._animate_zoom_to(target, view_anchor=center_v, duration_ms=150)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
+            self.stop_zoom_animation()
             self._pan_pending = True
             self._panning = False
             self._pan_origin = event.position()
@@ -2316,11 +3015,15 @@ class SchematicView(QGraphicsView):
             menu.addAction("Rotate 90° CW (R)", lambda: sc.rotate_selection_or_preview(90))
             menu.addAction("Rotate 90° CCW (Shift+R)", lambda: sc.rotate_selection_or_preview(-90))
             menu.addAction("Mirror (M)", sc.mirror_selection_or_preview)
+            if item.comp.label_offset:
+                menu.addAction("Reset Label Position", lambda: sc.reset_label_position(item))
             menu.addAction("Properties...", lambda: sc.double_clicked_item.emit(item))
             menu.addSeparator()
             menu.addAction("Delete (Del)", sc.delete_selection)
         else:
             menu.addAction("Edit Net Label...", lambda: sc.double_clicked_item.emit(item))
+            if item.wire.label_offset:
+                menu.addAction("Reset Label Position", lambda: sc.reset_label_position(item))
             menu.addSeparator()
             menu.addAction("Delete (Del)", sc.delete_selection)
         menu.exec(global_pos)
@@ -2351,12 +3054,26 @@ class SchematicView(QGraphicsView):
         else:
             super().keyPressEvent(event)
 
-    def fit_all(self) -> None:
+    def fit_all(self, animate: bool = True) -> None:
         br = self.scene().itemsBoundingRect()
         if br.isNull():
+            self.stop_zoom_animation()
             self.centerOn(0, 0)
             return
-        self.fitInView(br.adjusted(-50, -50, 50, 50), Qt.AspectRatioMode.KeepAspectRatio)
+        padded = br.adjusted(-50, -50, 50, 50)
+        if not animate or not self.isVisible():
+            self.stop_zoom_animation()
+            self.fitInView(padded, Qt.AspectRatioMode.KeepAspectRatio)
+            self._zoom_target_scale = float(self.transform().m11())
+            return
+        vr = self.viewport().rect()
+        if vr.width() <= 0 or vr.height() <= 0:
+            self.fitInView(padded, Qt.AspectRatioMode.KeepAspectRatio)
+            return
+        sx = vr.width() / max(1.0, padded.width())
+        sy = vr.height() / max(1.0, padded.height())
+        target_scale = max(0.2, min(10.0, min(sx, sy)))
+        self._animate_zoom_to(target_scale, target_center=padded.center(), duration_ms=220)
 
 
 # ---------------------------------------------------------------------------
@@ -3211,75 +3928,77 @@ class SchematicEditorWindow(QMainWindow):
     def _on_mode_changed(self, mode: str, symbol_id: str) -> None:
         self.select_act.setChecked(mode == "select")
         self.wire_act.setChecked(mode == "wire")
-        if mode != "place":
-            self.sym_list.clearSelection()
-        elif symbol_id:
-            for i in range(self.sym_list.count()):
-                it = self.sym_list.item(i)
-                if it.data(Qt.ItemDataRole.UserRole) == symbol_id:
-                    self.sym_list.setCurrentItem(it)
-                    break
+        if hasattr(self, "parts_group"):
+            if mode != "place":
+                self.parts_group.setExclusive(False)
+                btn = self.parts_group.checkedButton()
+                if btn is not None:
+                    btn.setChecked(False)
+                self.parts_group.setExclusive(True)
+            elif symbol_id:
+                btn = self._part_buttons.get(symbol_id)
+                if btn is not None:
+                    btn.setChecked(True)
         if mode in ("place", "wire"):
             self.view.setFocus()
 
-    # ---- Docks ----
+    def _filter_parts(self, query: str) -> None:
+        q = query.strip().lower()
+        for _cat_lbl, cat_grid, items in self._part_categories:
+            any_visible = False
+            for sym_id, sym_name, btn in items:
+                show = (not q) or (q in sym_id.lower()) or (q in sym_name.lower())
+                btn.setVisible(show)
+                if show:
+                    any_visible = True
+            _cat_lbl.setVisible(any_visible)
+            cat_grid.setVisible(any_visible)
+
+    def _card_frame(self) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("mixsimCard")
+        card.setStyleSheet(
+            "QFrame#mixsimCard {"
+            "  background-color: #161c25;"
+            "  border: 1px solid #263142;"
+            "  border-radius: 6px;"
+            "}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        return card, lay
 
     def _build_docks(self) -> None:
-        # Left dock: Project Explorer (top) + Parts Library (bottom)
-        left_split = QSplitter(Qt.Orientation.Vertical)
+        # Left dock: Beautiful categorized Parts Library (no embedded workspace explorer).
+        parts_root = QWidget()
+        ptl = QVBoxLayout(parts_root)
+        ptl.setContentsMargins(8, 8, 8, 8)
+        ptl.setSpacing(8)
 
-        proj_widget = QWidget()
-        pl = QVBoxLayout(proj_widget)
-        pl.setContentsMargins(4, 4, 4, 4)
-        pl.setSpacing(4)
+        self.parts_search = QLineEdit()
+        self.parts_search.setPlaceholderText("Search parts (e.g. R, diode, clk)…")
+        self.parts_search.setClearButtonEnabled(True)
+        self.parts_search.setStyleSheet(
+            "QLineEdit {"
+            "  background-color: #161c25; border: 1px solid #293548; border-radius: 5px;"
+            "  padding: 5px 8px; color: #e2e8f0;"
+            "}"
+            "QLineEdit:focus { border-color: #4cc9f0; }"
+        )
+        self.parts_search.textChanged.connect(self._filter_parts)
+        ptl.addWidget(self.parts_search)
 
-        self.ws_header_lbl = QLabel("No workspace open")
-        self.ws_header_lbl.setStyleSheet("font-weight: bold; color: #9fb0c7;")
-        pl.addWidget(self.ws_header_lbl)
+        parts_scroll = QScrollArea()
+        parts_scroll.setWidgetResizable(True)
+        parts_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        parts_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        parts_body = QWidget()
+        parts_body_lay = QVBoxLayout(parts_body)
+        parts_body_lay.setContentsMargins(0, 0, 2, 0)
+        parts_body_lay.setSpacing(10)
 
-        self.ws_empty_row = QWidget()
-        er = QHBoxLayout(self.ws_empty_row)
-        er.setContentsMargins(0, 0, 0, 0)
-        new_ws_btn = QPushButton("New Workspace")
-        new_ws_btn.clicked.connect(self._new_workspace_dialog)
-        open_ws_btn = QPushButton("Open...")
-        open_ws_btn.clicked.connect(self._open_workspace_dialog)
-        er.addWidget(new_ws_btn)
-        er.addWidget(open_ws_btn)
-        pl.addWidget(self.ws_empty_row)
-
-        self.ws_bar = QWidget()
-        wb = QHBoxLayout(self.ws_bar)
-        wb.setContentsMargins(0, 0, 0, 0)
-        wb.setSpacing(3)
-        for label, fn in (
-            ("+ Sch", self._project_new_schematic),
-            ("+ .v", self._project_new_verilog),
-            ("Import", self._project_import_file),
-            ("Refresh", self._refresh_project_tree),
-        ):
-            b = QPushButton(label)
-            b.clicked.connect(fn)
-            wb.addWidget(b)
-        pl.addWidget(self.ws_bar)
-
-        self.proj_tree = QTreeWidget()
-        self.proj_tree.setHeaderHidden(True)
-        self.proj_tree.setIndentation(14)
-        self.proj_tree.itemDoubleClicked.connect(self._on_project_item_activated)
-        self.proj_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.proj_tree.customContextMenuRequested.connect(self._on_project_context_menu)
-        pl.addWidget(self.proj_tree)
-        left_split.addWidget(proj_widget)
-
-        parts_widget = QWidget()
-        ptl = QVBoxLayout(parts_widget)
-        ptl.setContentsMargins(4, 4, 4, 4)
-        ptl.setSpacing(4)
-        parts_lbl = QLabel("Parts")
-        parts_lbl.setStyleSheet("font-weight: bold; color: #9fb0c7;")
-        ptl.addWidget(parts_lbl)
-        self.sym_list = QListWidget()
+        sym_by_id = {s.id: s for s in builtin_symbols()}
         part_tips = {
             "R": "Resistor — limits current (e.g. 1k = 1000 Ω)",
             "C": "Capacitor — stores charge (e.g. 1u = 1 µF, 10n, 100p)",
@@ -3295,22 +4014,104 @@ class SchematicEditorWindow(QMainWindow):
             "CLK": "Digital Clock — square-wave logic clock generator",
             "VERILOG": "Digital Logic Block — custom Verilog (.v / .sv) circuit",
         }
-        for sym in builtin_symbols():
-            it = QListWidgetItem(f"{sym.id} — {sym.name}")
-            it.setData(Qt.ItemDataRole.UserRole, sym.id)
-            it.setToolTip(part_tips.get(sym.id, sym.name))
-            self.sym_list.addItem(it)
-        self.sym_list.itemClicked.connect(
-            lambda item: self.scene.set_mode("place", item.data(Qt.ItemDataRole.UserRole))
+        part_short = {
+            "R": "Resistor",
+            "C": "Capacitor",
+            "L": "Inductor",
+            "V": "Voltage Src",
+            "I": "Current Src",
+            "D": "Diode",
+            "Q": "NPN BJT",
+            "M": "NMOS FET",
+            "S": "VC Switch",
+            "E": "Op-Amp",
+            "GND": "Ground",
+            "CLK": "Clock",
+            "VERILOG": "Verilog",
+        }
+        categories = (
+            ("PASSIVES", ("R", "C", "L")),
+            ("SOURCES & POWER", ("V", "I", "GND", "CLK")),
+            ("SEMICONDUCTORS", ("D", "Q", "M")),
+            ("BLOCKS & SWITCHES", ("S", "E", "VERILOG")),
         )
-        ptl.addWidget(self.sym_list)
-        left_split.addWidget(parts_widget)
-        left_split.setSizes([240, 380])
+        tile_style = (
+            "QToolButton {"
+            "  background-color: #171e28;"
+            "  border: 1px solid #263244;"
+            "  border-radius: 6px;"
+            "  padding: 5px 2px 4px 2px;"
+            "  color: #d9e1ec;"
+            "  font-size: 10px;"
+            "}"
+            "QToolButton:hover {"
+            "  background-color: #1f2a3a;"
+            "  border-color: #4cc9f0;"
+            "}"
+            "QToolButton:checked {"
+            "  background-color: #1b3b55;"
+            "  border: 1.5px solid #4cc9f0;"
+            "  color: #ffffff;"
+            "  font-weight: 600;"
+            "}"
+        )
 
-        self.left_dock = QDockWidget("Project && Parts", self)
-        self.left_dock.setWidget(left_split)
-        self.left_dock.setMinimumWidth(240)
+        self.parts_group = QButtonGroup(self)
+        self.parts_group.setExclusive(True)
+        self._part_buttons: dict[str, QToolButton] = {}
+        self._part_categories: list[tuple[QLabel, QWidget, list[tuple[str, str, QToolButton]]]] = []
+
+        for cat_name, ids in categories:
+            cat_lbl = QLabel(cat_name)
+            cat_lbl.setStyleSheet(
+                "color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.8px; padding-left: 2px;"
+            )
+            parts_body_lay.addWidget(cat_lbl)
+
+            grid_wrap = QWidget()
+            grid = QGridLayout(grid_wrap)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setSpacing(6)
+            cat_items: list[tuple[str, str, QToolButton]] = []
+            for idx, sid in enumerate(ids):
+                sym = sym_by_id.get(sid)
+                if sym is None:
+                    continue
+                btn = QToolButton()
+                btn.setCheckable(True)
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+                btn.setIcon(_render_symbol_icon(sym, 38))
+                btn.setIconSize(QSize(38, 38))
+                display = part_short.get(sid, sym.name)
+                btn.setText(f"{display}\n({sid})")
+                btn.setToolTip(part_tips.get(sid, sym.name))
+                btn.setMinimumSize(0, 84)
+                btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                btn.setStyleSheet(tile_style)
+                btn.clicked.connect(lambda _checked, s=sid: self.scene.set_mode("place", s))
+                self.parts_group.addButton(btn)
+                self._part_buttons[sid] = btn
+                grid.addWidget(btn, idx // 2, idx % 2)
+                cat_items.append((sid, f"{sym.name} {display}", btn))
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            parts_body_lay.addWidget(grid_wrap)
+            self._part_categories.append((cat_lbl, grid_wrap, cat_items))
+
+        parts_body_lay.addStretch(1)
+        parts_scroll.setWidget(parts_body)
+        ptl.addWidget(parts_scroll, stretch=1)
+
+        parts_hint = QLabel("Tip: Press R to rotate · M to mirror · Esc to cancel")
+        parts_hint.setWordWrap(True)
+        parts_hint.setStyleSheet("color: #6e819b; font-size: 10px; padding: 2px;")
+        ptl.addWidget(parts_hint)
+
+        self.left_dock = QDockWidget("Parts", self)
+        self.left_dock.setWidget(parts_root)
+        self.left_dock.setMinimumWidth(250)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.left_dock)
+        self.resizeDocks([self.left_dock], [260], Qt.Orientation.Horizontal)
 
         # Right dock: Scrollable Property Inspector
         insp = QWidget()
@@ -3465,16 +4266,33 @@ class SchematicEditorWindow(QMainWindow):
         wf.addRow(apply_w)
         iv.addWidget(self.wire_box)
 
-        # Simulation setup form (plain-language controls; SPICE details tucked away)
+        # Simulation setup panel (modern card-based layout; keeps all field names intact)
         self.sim_box = QWidget()
-        sf = QFormLayout(self.sim_box)
-        sf.setContentsMargins(0, 4, 0, 0)
-        sim_tip = QLabel("Configure what to measure, then press F7 to run.")
-        sim_tip.setWordWrap(True)
-        sim_tip.setStyleSheet("color: #8ea0b8; font-size: 11px;")
-        sf.addRow(sim_tip)
+        sv = QVBoxLayout(self.sim_box)
+        sv.setContentsMargins(0, 2, 0, 0)
+        sv.setSpacing(10)
 
+        sim_tip = QLabel("Configure analysis settings, then press F7 to run.")
+        sim_tip.setWordWrap(True)
+        sim_tip.setStyleSheet("color: #7f93ad; font-size: 11px;")
+        sv.addWidget(sim_tip)
+
+        # Card 1: Sheet info
+        sheet_card, sheet_lay = self._card_frame()
+        sheet_hdr = QLabel("SHEET")
+        sheet_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.8px;")
         self.s_title_edit = QLineEdit()
+        self.s_title_edit.setPlaceholderText("Untitled Schematic")
+        sheet_lay.addWidget(sheet_hdr)
+        sheet_lay.addWidget(self.s_title_edit)
+        sv.addWidget(sheet_card)
+
+        # Card 2: Analysis mode & parameters
+        an_card, an_lay = self._card_frame()
+        an_hdr = QLabel("ANALYSIS MODE")
+        an_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.8px;")
+        an_lay.addWidget(an_hdr)
+
         self.s_analysis_combo = QComboBox()
         for label, key in (
             ("Time Domain (Transient)", "tran"),
@@ -3483,89 +4301,198 @@ class SchematicEditorWindow(QMainWindow):
             ("DC Operating Point", "op"),
         ):
             self.s_analysis_combo.addItem(label, key)
-        self.s_analysis_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.s_analysis_combo.setMinimumContentsLength(10)
+        self.s_analysis_combo.setVisible(False)
+
+        seg_row = QHBoxLayout()
+        seg_row.setSpacing(4)
+        self.s_mode_group = QButtonGroup(self)
+        self.s_mode_group.setExclusive(True)
+        self._s_mode_btns: dict[str, QPushButton] = {}
+        seg_style = (
+            "QPushButton {"
+            "  background-color: #11161d; border: 1px solid #283446; border-radius: 4px;"
+            "  padding: 5px 2px; color: #9fb0c7; font-size: 11px; min-width: 0px;"
+            "}"
+            "QPushButton:hover { background-color: #1d2735; color: #e2e8f0; }"
+            "QPushButton:checked {"
+            "  background-color: #1d4665; border-color: #4cc9f0; color: #ffffff; font-weight: 600;"
+            "}"
+        )
+        for short_lbl, key in (("Tran", "tran"), ("AC", "ac"), ("DC", "dc"), ("OP", "op")):
+            b = QPushButton(short_lbl)
+            b.setCheckable(True)
+            b.setMinimumWidth(0)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setStyleSheet(seg_style)
+            b.clicked.connect(lambda _c, k=key: self.s_analysis_combo.setCurrentIndex(self.s_analysis_combo.findData(k)))
+            self.s_mode_group.addButton(b)
+            self._s_mode_btns[key] = b
+            seg_row.addWidget(b, stretch=1)
+        an_lay.addLayout(seg_row)
+
+        self.s_mode_desc = QLabel("Time-domain waveform simulation")
+        self.s_mode_desc.setStyleSheet("color: #7e92ad; font-size: 10px;")
+        an_lay.addWidget(self.s_mode_desc)
+
         self.s_analysis_combo.currentIndexChanged.connect(
             lambda _i: self._update_analysis_fields(self._current_analysis_kind())
         )
+
         self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit = QLineEdit(), QLineEdit(), QLineEdit()
-        self.s_tstep_edit.setPlaceholderText("e.g. 5u (5 µs)")
-        self.s_tstop_edit.setPlaceholderText("e.g. 5m (5 ms)")
-        self.s_tmax_edit.setPlaceholderText("0 = automatic")
+        self.s_tstep_edit.setPlaceholderText("e.g. 5u")
+        self.s_tstop_edit.setPlaceholderText("e.g. 5m")
+        self.s_tmax_edit.setPlaceholderText("0 = auto")
+        for ed in (self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit):
+            ed.setMinimumWidth(0)
         self.s_ac_sweep = QComboBox()
         for label, key in (("Decade", "dec"), ("Octave", "oct"), ("Linear", "lin")):
             self.s_ac_sweep.addItem(label, key)
-        self.s_ac_sweep.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.s_ac_sweep.setMinimumContentsLength(8)
         self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop = QLineEdit(), QLineEdit(), QLineEdit()
         self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step = (
             QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
         )
-        self.s_vars_tbl = QTableWidget(0, 2)
-        self.s_vars_tbl.setHorizontalHeaderLabels(["Parameter", "Value"])
-        self.s_vars_tbl.verticalHeader().setVisible(False)
-        self.s_vars_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.s_vars_tbl.setMinimumWidth(80)
-        self.s_vars_tbl.setMaximumHeight(96)
-        self.s_vars_tbl.setToolTip("Reusable values usable inside part values (e.g. Rload = 10k)")
-        vbtns = QHBoxLayout()
-        add_v = QPushButton("+ Parameter")
+        for ed in (self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop, self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step):
+            ed.setMinimumWidth(0)
+
+        an_form = QFormLayout()
+        an_form.setContentsMargins(0, 2, 0, 0)
+        an_form.setSpacing(6)
+        an_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self.s_tran_lbls = (QLabel("Time Step (s)"), QLabel("Stop Time (s)"), QLabel("Max Step (s)"))
+        for lbl, ed in zip(self.s_tran_lbls, (self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit)):
+            an_form.addRow(lbl, ed)
+        self.s_ac_lbls = (QLabel("Sweep Scale"), QLabel("Points"), QLabel("Start Freq (Hz)"), QLabel("Stop Freq (Hz)"))
+        for lbl, ed in zip(self.s_ac_lbls, (self.s_ac_sweep, self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop)):
+            an_form.addRow(lbl, ed)
+        self.s_dc_lbls = (QLabel("Source Name"), QLabel("Start Value"), QLabel("Stop Value"), QLabel("Step Size"))
+        for lbl, ed in zip(self.s_dc_lbls, (self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step)):
+            an_form.addRow(lbl, ed)
+        an_lay.addLayout(an_form)
+
+        self.s_op_note = QLabel("Solves the steady-state DC node voltages with no time sweep.")
+        self.s_op_note.setWordWrap(True)
+        self.s_op_note.setStyleSheet("color: #9fb0c7; font-size: 11px; padding: 4px 0;")
+        an_lay.addWidget(self.s_op_note)
+
+        self.s_summary_lbl = QLabel("")
+        self.s_summary_lbl.setStyleSheet(
+            "color: #4cc9f0; font-size: 10px; background: #10202e; "
+            "border: 1px solid #1e425d; border-radius: 4px; padding: 3px 6px;"
+        )
+        an_lay.addWidget(self.s_summary_lbl)
+        for ed in (
+            self.s_tstep_edit, self.s_tstop_edit, self.s_ac_pts,
+            self.s_ac_fstart, self.s_ac_fstop, self.s_dc_start, self.s_dc_stop, self.s_dc_step,
+        ):
+            ed.textChanged.connect(self._update_sim_summary)
+        self.s_ac_sweep.currentIndexChanged.connect(lambda _i: self._update_sim_summary())
+        sv.addWidget(an_card)
+
+        # Card 3: Design Parameters
+        var_card, var_lay = self._card_frame()
+        vhdr_row = QHBoxLayout()
+        vhdr = QLabel("DESIGN PARAMETERS")
+        vhdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.8px;")
+        vhdr_row.addWidget(vhdr, stretch=1)
+        add_v = QPushButton("+")
+        add_v.setFixedSize(26, 22)
+        add_v.setStyleSheet("QPushButton { padding: 0px; font-weight: bold; font-size: 13px; }")
+        add_v.setToolTip("Add parameter")
         add_v.clicked.connect(lambda: self.s_vars_tbl.insertRow(self.s_vars_tbl.rowCount()))
-        del_v = QPushButton("- Parameter")
+        del_v = QPushButton("−")
+        del_v.setFixedSize(26, 22)
+        del_v.setStyleSheet("QPushButton { padding: 0px; font-weight: bold; font-size: 13px; }")
+        del_v.setToolTip("Remove selected parameter")
         del_v.clicked.connect(
             lambda: self.s_vars_tbl.removeRow(self.s_vars_tbl.currentRow())
             if self.s_vars_tbl.currentRow() >= 0 else None
         )
-        vbtns.addWidget(add_v)
-        vbtns.addWidget(del_v)
+        vhdr_row.addWidget(add_v)
+        vhdr_row.addWidget(del_v)
+        var_lay.addLayout(vhdr_row)
 
-        self.s_brg_adv_btn = QPushButton("▸ Advanced: Logic–Analog Levels")
+        self.s_vars_tbl = QTableWidget(0, 2)
+        self.s_vars_tbl.setHorizontalHeaderLabels(["Name", "Value"])
+        self.s_vars_tbl.verticalHeader().setVisible(False)
+        self.s_vars_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.s_vars_tbl.setMinimumWidth(80)
+        self.s_vars_tbl.setMaximumHeight(110)
+        self.s_vars_tbl.setStyleSheet(
+            "QTableWidget { background-color: #11161d; border: 1px solid #243041; border-radius: 4px; }"
+        )
+        self.s_vars_tbl.setToolTip("Reusable values usable inside part values (e.g. Rload = 10k)")
+        var_lay.addWidget(self.s_vars_tbl)
+        sv.addWidget(var_card)
+
+        # Card 4: Collapsible Logic–Analog Bridge Levels
+        brg_card, brg_lay = self._card_frame()
+        self.s_brg_adv_btn = QPushButton("▸ Logic–Analog Levels")
         self.s_brg_adv_btn.setCheckable(True)
-        self.s_brg_adv_btn.setStyleSheet("text-align: left; color: #9fb0c7;")
+        self.s_brg_adv_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; text-align: left; "
+            "color: #9fb0c7; font-size: 11px; font-weight: bold; padding: 1px 0; }"
+            "QPushButton:hover { color: #e2e8f0; }"
+        )
+        self.s_brg_summary_lbl = QLabel("0.8/2.0 V  →  0/3.3 V  ·  50 Ω")
+        self.s_brg_summary_lbl.setStyleSheet("color: #6d829d; font-size: 10px;")
+        brg_lay.addWidget(self.s_brg_adv_btn)
+        brg_lay.addWidget(self.s_brg_summary_lbl)
+
         self.s_brg_adv_box = QWidget()
         brg_form = QFormLayout(self.s_brg_adv_box)
-        brg_form.setContentsMargins(0, 2, 0, 2)
+        brg_form.setContentsMargins(0, 4, 0, 0)
+        brg_form.setSpacing(6)
         self.s_brg_vil, self.s_brg_vih = QLineEdit(), QLineEdit()
         self.s_brg_vol, self.s_brg_voh = QLineEdit(), QLineEdit()
         self.s_brg_rout = QLineEdit()
+        for ed in (self.s_brg_vil, self.s_brg_vih, self.s_brg_vol, self.s_brg_voh, self.s_brg_rout):
+            ed.setMinimumWidth(0)
+        self.s_brg_vil.setPlaceholderText("Vil")
+        self.s_brg_vih.setPlaceholderText("Vih")
+        self.s_brg_vol.setPlaceholderText("Vol")
+        self.s_brg_voh.setPlaceholderText("Voh")
         brg_form.addRow("Input Low / High (V)", self._pair_row(self.s_brg_vil, self.s_brg_vih))
         brg_form.addRow("Output Low / High (V)", self._pair_row(self.s_brg_vol, self.s_brg_voh))
         brg_form.addRow("Output Res. (Ω)", self.s_brg_rout)
+        for ed in (self.s_brg_vil, self.s_brg_vih, self.s_brg_vol, self.s_brg_voh, self.s_brg_rout):
+            ed.textChanged.connect(self._update_brg_summary)
         self.s_brg_adv_box.setVisible(False)
         self.s_brg_adv_btn.toggled.connect(self._toggle_brg_adv)
+        brg_lay.addWidget(self.s_brg_adv_box)
+        sv.addWidget(brg_card)
 
+        # Action footer
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
         apply_s = QPushButton("Apply Setup")
+        apply_s.setMinimumHeight(32)
+        apply_s.setStyleSheet(
+            "QPushButton { background-color: #1f5f8b; border: 1px solid #4cc9f0; "
+            "border-radius: 5px; color: #ffffff; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2874a6; }"
+            "QPushButton:pressed { background-color: #184b6e; }"
+        )
         apply_s.clicked.connect(self._apply_sim_setup)
+        run_s = QPushButton("Run (F7)")
+        run_s.setMinimumHeight(32)
+        run_s.clicked.connect(lambda: self.run_simulation())
+        btn_row.addWidget(apply_s, stretch=2)
+        btn_row.addWidget(run_s, stretch=1)
+        sv.addLayout(btn_row)
 
-        sf.addRow("Sheet Title", self.s_title_edit)
-        sf.addRow("Simulation Type", self.s_analysis_combo)
-        self.s_tran_lbls = (QLabel("Time Step (s)"), QLabel("Stop Time (s)"), QLabel("Max Step (s)"))
-        for lbl, ed in zip(self.s_tran_lbls, (self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit)):
-            sf.addRow(lbl, ed)
-        self.s_ac_lbls = (QLabel("Sweep Scale"), QLabel("Points"), QLabel("Start Freq (Hz)"), QLabel("Stop Freq (Hz)"))
-        for lbl, ed in zip(self.s_ac_lbls, (self.s_ac_sweep, self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop)):
-            sf.addRow(lbl, ed)
-        self.s_dc_lbls = (QLabel("Source Name"), QLabel("Start Value"), QLabel("Stop Value"), QLabel("Step Size"))
-        for lbl, ed in zip(self.s_dc_lbls, (self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step)):
-            sf.addRow(lbl, ed)
-        sf.addRow(QLabel("Design Parameters"))
-        sf.addRow(self.s_vars_tbl)
-        sf.addRow(vbtns)
-        sf.addRow(self.s_brg_adv_btn)
-        sf.addRow(self.s_brg_adv_box)
-        sf.addRow(apply_s)
         iv.addWidget(self.sim_box)
         iv.addStretch(1)
 
         insp_scroll = QScrollArea()
         insp_scroll.setWidgetResizable(True)
+        insp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         insp_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         insp_scroll.setWidget(insp)
         self.insp_dock = QDockWidget("Inspector", self)
         self.insp_dock.setWidget(insp_scroll)
-        self.insp_dock.setMinimumWidth(300)
+        self.insp_dock.setMinimumWidth(310)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.insp_dock)
-        self.resizeDocks([self.insp_dock], [320], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.insp_dock], [330], Qt.Orientation.Horizontal)
 
         # Bottom dock: compact Console
         con_wrap = QWidget()
@@ -3643,15 +4570,61 @@ class SchematicEditorWindow(QMainWindow):
 
     def _toggle_brg_adv(self, checked: bool) -> None:
         self.s_brg_adv_box.setVisible(checked)
-        self.s_brg_adv_btn.setText(("▾ " if checked else "▸ ") + "Advanced: Logic–Analog Levels")
+        self.s_brg_adv_btn.setText(("▾ " if checked else "▸ ") + "Logic–Analog Levels")
+
+    def _update_brg_summary(self) -> None:
+        vil = self.s_brg_vil.text().strip() or "0.8"
+        vih = self.s_brg_vih.text().strip() or "2.0"
+        vol = self.s_brg_vol.text().strip() or "0"
+        voh = self.s_brg_voh.text().strip() or "3.3"
+        rout = self.s_brg_rout.text().strip() or "50"
+        self.s_brg_summary_lbl.setText(f"{vil}/{vih} V  →  {vol}/{voh} V  ·  {rout} Ω")
+
+    def _update_sim_summary(self) -> None:
+        kind = self._current_analysis_kind()
+        txt = ""
+        try:
+            if kind == "tran":
+                ts = float(self.s_tstep_edit.text().strip() or "0")
+                tp = float(self.s_tstop_edit.text().strip() or "0")
+                if ts > 0 and tp > 0:
+                    txt = f"≈ {int(round(tp / ts)):,} samples  ({tp:g} s)"
+            elif kind == "ac":
+                pts = int(float(self.s_ac_pts.text().strip() or "0"))
+                f0 = float(self.s_ac_fstart.text().strip() or "0")
+                f1 = float(self.s_ac_fstop.text().strip() or "0")
+                if pts > 0 and f0 > 0 and f1 > f0:
+                    txt = f"{pts} pts/{self.s_ac_sweep.currentText().lower()}  ({f0:g} – {f1:g} Hz)"
+            elif kind == "dc":
+                d0 = float(self.s_dc_start.text().strip() or "0")
+                d1 = float(self.s_dc_stop.text().strip() or "0")
+                ds = float(self.s_dc_step.text().strip() or "0")
+                if ds > 0 and d1 >= d0:
+                    txt = f"{int(round((d1 - d0) / ds)) + 1:,} steps  ({d0:g} → {d1:g})"
+        except ValueError:
+            txt = ""
+        self.s_summary_lbl.setText(txt)
+        self.s_summary_lbl.setVisible(bool(txt))
 
     def _update_analysis_fields(self, kind: str) -> None:
+        btn = self._s_mode_btns.get(kind)
+        if btn is not None:
+            btn.setChecked(True)
+        descs = {
+            "tran": "Time-domain waveform simulation",
+            "ac": "Small-signal frequency response sweep",
+            "dc": "Sweeps a source voltage or current",
+            "op": "Steady-state DC bias point",
+        }
+        self.s_mode_desc.setText(descs.get(kind, ""))
         for w in (*self.s_tran_lbls, self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit):
             w.setVisible(kind == "tran")
         for w in (*self.s_ac_lbls, self.s_ac_sweep, self.s_ac_pts, self.s_ac_fstart, self.s_ac_fstop):
             w.setVisible(kind == "ac")
         for w in (*self.s_dc_lbls, self.s_dc_src, self.s_dc_start, self.s_dc_stop, self.s_dc_step):
             w.setVisible(kind == "dc")
+        self.s_op_note.setVisible(kind == "op")
+        self._update_sim_summary()
 
     # ---- Workspace & Project Management ----
 
@@ -3765,39 +4738,8 @@ class SchematicEditorWindow(QMainWindow):
         self._update_title()
 
     def _refresh_project_tree(self) -> None:
-        has_ws = self.workspace is not None
-        self.ws_empty_row.setVisible(not has_ws)
-        self.ws_bar.setVisible(has_ws)
-        self.proj_tree.setVisible(has_ws)
-        self.proj_tree.clear()
-        if not self.workspace:
-            self.ws_header_lbl.setText("No workspace open")
-            return
-        ws = self.workspace
-        self.ws_header_lbl.setText(f"Workspace: {ws.name}")
-        self.ws_header_lbl.setToolTip(str(ws.root))
-
-        sections = [
-            ("schematics", "schematics", ws.list_schematics()),
-            ("rtl", "rtl", ws.list_rtl()),
-            ("sim", "sim", ws.list_sim_results()),
-        ]
-        bold = QFont()
-        bold.setBold(True)
-        tab = self._active_tab()
-        cur_resolved = tab.path.resolve() if (tab and tab.path) else None
-        for label, kind, files in sections:
-            folder_item = QTreeWidgetItem([f"{label}/ ({len(files)})"])
-            folder_item.setData(0, Qt.ItemDataRole.UserRole, ("folder", kind))
-            for f in files:
-                child = QTreeWidgetItem([f.name])
-                child.setData(0, Qt.ItemDataRole.UserRole, ("file", str(f)))
-                child.setToolTip(0, str(f))
-                if cur_resolved is not None and f.resolve() == cur_resolved:
-                    child.setFont(0, bold)
-                folder_item.addChild(child)
-            self.proj_tree.addTopLevelItem(folder_item)
-            folder_item.setExpanded(True)
+        # Workspace explorer lives in WorkspaceWindow; schematic editor shows only the Parts dock.
+        return
 
     def _open_verilog_window(self, path: Path) -> VerilogEditorWindow:
         resolved = path.resolve()
@@ -4374,11 +5316,13 @@ class SchematicEditorWindow(QMainWindow):
     def _apply_wire(self) -> None:
         if not self._inspected_wire_id:
             return
-        self.undo_stack.push(
-            EditWireLabelCommand(
-                self.doc, self._inspected_wire_id, self.w_label_edit.text().strip(), self.scene.rebuild
+        new_lbl = self.w_label_edit.text().strip()
+        cmd = EditWireLabelCommand(self.doc, self._inspected_wire_id, new_lbl, self.scene.rebuild)
+        self.undo_stack.push(cmd)
+        if cmd.cleared:
+            self.statusBar().showMessage(
+                f"Moved net label '{new_lbl}' (removed duplicate label on the same connected net)"
             )
-        )
 
     def _apply_sim_setup(self) -> None:
         kind = self._current_analysis_kind()
