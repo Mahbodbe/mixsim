@@ -16,7 +16,11 @@ from PyQt6.QtWidgets import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "build" / ("mixsim.exe" if sys.platform == "win32" else "mixsim")
+_CLI_NAME = "mixsim.exe" if sys.platform == "win32" else "mixsim"
+CLI = next(
+    (p for p in (ROOT / "bin" / _CLI_NAME, ROOT / "build" / _CLI_NAME) if p.exists()),
+    ROOT / "build" / _CLI_NAME,
+)
 SAMPLE_NETLIST = ROOT / "examples" / "rc_clk.cir"
 DEFAULT_VERILOG = """module clk_div(input logic clk, output logic q);
     always_ff @(posedge clk) q <= ~q;
@@ -49,6 +53,8 @@ class MixSimWindow(QMainWindow):
             ("Parse Netlist", self.parse_netlist),
             ("Run ngspice", self.run_ngspice),
             ("Run Verilator", self.run_verilator),
+            ("Schematic Editor", self.open_schematic_editor),
+            ("Waveform Analyzer", self.open_waveform_analyzer),
         ):
             b = QPushButton(label)
             b.clicked.connect(handler)
@@ -91,6 +97,18 @@ class MixSimWindow(QMainWindow):
 
     def run_verilator(self) -> None:
         self._run_cli(self.verilog_edit.toPlainText(), ".v", ["--verilator"])
+
+    def open_schematic_editor(self) -> None:
+        from schematic_editor import SchematicEditorWindow
+
+        self._sch_win = SchematicEditorWindow()
+        self._sch_win.show()
+
+    def open_waveform_analyzer(self) -> None:
+        from waveform_viewer import WaveformAnalyzerWindow
+
+        self._wf_win = WaveformAnalyzerWindow()
+        self._wf_win.show()
 
 
 if __name__ == "__main__":
