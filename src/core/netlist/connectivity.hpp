@@ -24,6 +24,7 @@ enum class DiagnosticCode : uint8_t {
     InvalidDirective,
     InvalidBridgeConfig,
     MissingVerilogPath,
+    MissingModel,
 };
 
 struct CompileDiagnostic {

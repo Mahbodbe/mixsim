@@ -88,7 +88,9 @@ struct AnalogTrace {
 struct DigitalEvent {
     double time = 0.0;
     LogicState state = LogicState::X;
+    std::array<uint8_t, 7> _pad{};
 };
+static_assert(sizeof(DigitalEvent) == 16, "MXSW v1 DigitalEvent must be 16 bytes");
 
 struct DigitalTrack {
     std::string name;
@@ -162,6 +164,15 @@ public:
         digital_.back().name = name;
         digital_index_.emplace(name, idx);
         return digital_.back();
+    }
+
+    void promote_analog_to_complex(std::size_t trace_idx) {
+        auto& t = analog_[trace_idx];
+        if (t.is_complex) return;
+        t.is_complex = true;
+        while (t.imag.size() < t.real.size()) {
+            t.imag.push_back(0.0);
+        }
     }
 
     void add_analog_sample(std::size_t trace_idx, double re, double im = 0.0) {

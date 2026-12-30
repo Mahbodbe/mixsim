@@ -52,7 +52,11 @@ std::string to_lower(std::string s) {
 }
 
 bool is_error_line(const std::string& lower) {
-    return lower.find("timestep too small") != std::string::npos ||
+    return lower.find("error on line") != std::string::npos ||
+           lower.find("unable to find definition of model") != std::string::npos ||
+           lower.find("unknown model") != std::string::npos ||
+           lower.find("too few parameters") != std::string::npos ||
+           lower.find("timestep too small") != std::string::npos ||
            lower.find("fatal error") != std::string::npos ||
            lower.find("no such device") != std::string::npos ||
            lower.find("cannot find") != std::string::npos ||
@@ -275,6 +279,11 @@ std::string NgspiceDriver::translate_error(const std::string& raw_log) {
     if (lower.find("unable to find definition of model") != std::string::npos ||
         lower.find("unknown model") != std::string::npos) {
         return raw_log + " [hint: verify the component's .model card is defined and matches model name]";
+    }
+    if (lower.find("error on line") != std::string::npos ||
+        lower.find("circuit not parsed") != std::string::npos ||
+        lower.find("too few parameters") != std::string::npos) {
+        return raw_log + " [hint: check component values and model names (e.g. diodes/transistors require a Model name like 1N4148)]";
     }
     if (lower.find("d_cosim") != std::string::npos && lower.find("not found") != std::string::npos) {
         return raw_log + " [hint: ensure XSPICE digital.cm is loaded via SPICE_SCRIPTS/spinit]";
@@ -581,8 +590,6 @@ int NgspiceDriver::cb_send_init_data(void* info_ptr, int /*ident*/, void* user) 
         const bool is_scale = (name == "time" || name == "frequency" ||
                                name == "v-sweep" || name == "i-sweep");
         const bool is_complex = !v->is_real;
-        auto& existing_before = self->active_store_->analog_traces();
-        const std::size_t before = existing_before.size();
         self->active_store_->ensure_analog(name, is_scale, is_complex);
         // Look up its index.
         const auto& traces = self->active_store_->analog_traces();
@@ -592,7 +599,6 @@ int NgspiceDriver::cb_send_init_data(void* info_ptr, int /*ident*/, void* user) 
                 break;
             }
         }
-        (void)before;
     }
     return 0;
 }
@@ -610,8 +616,7 @@ int NgspiceDriver::cb_send_data(void* vecs_ptr, int num, int /*ident*/, void* us
         const std::size_t trace_idx = self->analog_map_[static_cast<std::size_t>(i)];
         if (trace_idx == static_cast<std::size_t>(-1)) continue;
         if (v->is_complex) {
-            auto& t = const_cast<AnalogTrace&>(self->active_store_->analog_traces()[trace_idx]);
-            if (!t.is_complex) t.is_complex = true;
+            self->active_store_->promote_analog_to_complex(trace_idx);
             self->active_store_->add_analog_sample(trace_idx, v->creal, v->cimag);
         } else {
             self->active_store_->add_analog_sample(trace_idx, v->creal, 0.0);
@@ -667,16 +672,6 @@ int NgspiceDriver::cb_send_evt_data(int node_idx, double step, double /*dvalue*/
     if (track_idx == static_cast<std::size_t>(-1)) return 0;
 
     self->active_store_->add_digital_event(track_idx, step, WaveformStore::parse_xspice_state(svalue));
-    return 0;
-}
-
-int NgspiceDriver::cb_get_sync_data(double /*actualtime*/, double* delta, double /*olddelta*/,
-                                    int /*redostep*/, int /*ident*/, int location, void* user) {
-    if (!user || !delta || location != 0) return 0;
-    auto* self = static_cast<NgspiceDriver*>(user);
-    if (self->effective_max_dt_ > 0.0 && *delta > self->effective_max_dt_) {
-        *delta = self->effective_max_dt_;
-    }
     return 0;
 }
 

@@ -73,8 +73,6 @@ private:
                                 void* pvalue, int plen, int mode, int ident, void* user);
     static int cb_send_init_evt_data(int node_idx, int max_nodes, char* name, char* udn_name,
                                      int ident, void* user);
-    static int cb_get_sync_data(double actualtime, double* delta, double olddelta,
-                                int redostep, int ident, int location, void* user);
 
     std::mutex mutex_;
     bool initialized_ = false;
