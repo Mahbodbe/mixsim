@@ -820,11 +820,84 @@ def test_drag_optimizations_and_edge_cases() -> None:
     u_tj, s_tj = se.compute_connected_wire_updates(d_tj, {}, {"rail": (0, -20)})
     assert u_tj["rail"] == ((0, -20), (100, -20)) and u_tj["tap"] == ((50, -20), (50, 40)), (u_tj, s_tj)
     assert s_tj == [], s_tj
-
     win.undo_stack.setClean()
     win.close()
     app.processEvents()
     print("OK: drag optimizations, T-junction sliding, zero-length cleanup, live junctions, zoomed-out pick")
+
+
+def test_pr_ux_and_diagnostics_fixes() -> None:
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    win = se.SchematicEditorWindow()
+    win.scene.clearSelection()
+    win.scene._comp_items["R1"].setSelected(True)
+
+    # 1. Persian keyboard layout shortcuts ('ق' -> R, 'پ' -> M, 'ص' -> W) and Shift+R CCW rotate.
+    ev_fa_r = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_unknown, Qt.KeyboardModifier.NoModifier, "ق")
+    win.view.keyPressEvent(ev_fa_r)
+    assert next(c for c in win.doc.components if c.id == "R1").rotation_deg == 90
+
+    ev_shift_r = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_R, Qt.KeyboardModifier.ShiftModifier, "R")
+    win.view.keyPressEvent(ev_shift_r)
+    assert next(c for c in win.doc.components if c.id == "R1").rotation_deg == 0
+
+    ev_fa_m = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_unknown, Qt.KeyboardModifier.NoModifier, "پ")
+    win.view.keyPressEvent(ev_fa_m)
+    assert next(c for c in win.doc.components if c.id == "R1").mirrored is True
+
+    ev_fa_w = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_unknown, Qt.KeyboardModifier.NoModifier, "ص")
+    win.view.keyPressEvent(ev_fa_w)
+    assert win.scene.mode == "wire"
+    win.scene.set_mode("select")
+
+    # 2. Dragging a component connected to a T-junction keeps all wires strictly orthogonal (no diagonals).
+    t_doc = se.make_rc_example()
+    t_doc.components.append(se.ComponentDef("D1", "D", "", (100, 40), rotation_deg=90, model_name="1N4148"))
+    t_doc.wires.append(se.WireDef("w_t", (100, 0), (100, 40)))
+    upd, stubs = se.compute_connected_wire_updates(t_doc, {"D1": (-20, 10)}, {})
+    for ns, ne in upd.values():
+        assert ns[0] == ne[0] or ns[1] == ne[1], f"Diagonal updated wire: {ns} -> {ne}"
+    for a, b in stubs:
+        assert a[0] == b[0] or a[1] == b[1], f"Diagonal stub wire: {a} -> {b}"
+
+    # 3. Default diode model simulates cleanly via CLI, and missing model gives structured MISSING_MODEL.
+    assert se._default_model_name("D") == "1N4148"
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        d_doc = se.make_rc_example()
+        d_doc.components.append(se.ComponentDef("D1", "D", "", (100, 40), rotation_deg=90, model_name="1N4148"))
+        d_doc.wires.append(se.WireDef("wd1", (100, 0), (100, 40)))
+        d_doc.wires.append(se.WireDef("wd2", (100, 80), (100, 120)))
+        sch_ok = td_path / "diode_ok.json"
+        sch_ok.write_text(d_doc.to_json_string(), encoding="utf-8")
+        proc = subprocess.run(
+            [str(CLI), "--schematic", str(sch_ok), "--work-dir", str(td_path)],
+            capture_output=True, text=True, env=_cli_env(), timeout=60,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+        d_doc.components[-1].model_name = ""
+        sch_bad = td_path / "diode_bad.json"
+        sch_bad.write_text(d_doc.to_json_string(), encoding="utf-8")
+        proc_bad = subprocess.run(
+            [str(CLI), "--schematic", str(sch_bad), "--compile-only"],
+            capture_output=True, text=True, env=_cli_env(), timeout=30,
+        )
+        assert proc_bad.returncode != 0
+        assert "MISSING_MODEL" in proc_bad.stderr and "comp=D1" in proc_bad.stderr, proc_bad.stderr
+
+    # 4. Double "Error: Error:" prefix is stripped and circuit-not-parsed has an actionable hint.
+    issues = se.parse_console_diagnostics("Error: Error: circuit not parsed.\n", win.doc)
+    assert len(issues) == 1
+    assert issues[0].message == "circuit not parsed."
+    assert issues[0].hint
+    win.undo_stack.setClean()
+    win.close()
+    app.processEvents()
+    print("OK: layout-independent shortcuts, orthogonal T-junction drag, diode default models & diagnostics")
 
 
 def test_multitab_verilog_sync_and_hub_ui() -> None:
@@ -1033,4 +1106,5 @@ if __name__ == "__main__":
     test_workspace_and_project_management()
     test_multitab_verilog_sync_and_hub_ui()
     test_launcher_workspace_view_and_independent_simulations()
+    test_pr_ux_and_diagnostics_fixes()
     print("ALL PHASE 4 & 5 CHECKS PASSED")

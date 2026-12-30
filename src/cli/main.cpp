@@ -97,6 +97,7 @@ const char* diag_code_str(mixsim::core::DiagnosticCode c) {
         case mixsim::core::DiagnosticCode::InvalidDirective: return "INVALID_DIRECTIVE";
         case mixsim::core::DiagnosticCode::InvalidBridgeConfig: return "INVALID_BRIDGE_CONFIG";
         case mixsim::core::DiagnosticCode::MissingVerilogPath: return "MISSING_VERILOG_PATH";
+        case mixsim::core::DiagnosticCode::MissingModel: return "MISSING_MODEL";
     }
     return "UNKNOWN";
 }

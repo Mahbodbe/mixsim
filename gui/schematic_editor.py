@@ -597,6 +597,12 @@ def _default_value(symbol_id: str) -> str:
     }.get(symbol_id, "")
 
 
+def _default_model_name(symbol_id: str) -> str:
+    return {
+        "D": "1N4148", "Q": "2N2222", "M": "2N7000", "S": "SW_IDEAL"
+    }.get(symbol_id, "")
+
+
 _SOURCE_PULSE_KEYS = ("v1", "v2", "td", "tr", "tf", "pw", "per")
 _SOURCE_SINE_KEYS = ("vo", "va", "freq", "td", "theta")
 _PARAM_SYMBOLS = {
@@ -880,6 +886,36 @@ def compute_connected_wire_updates(
         ne = (w.end[0] + ed[0], w.end[1] + ed[1])
         if ns != w.start or ne != w.end:
             updates[w.id] = (ns, ne)
+
+    # Enforce strict Manhattan orthogonality so dragging near junctions never creates diagonal wires.
+    for wid, (ns, ne) in list(updates.items()):
+        if ns[0] == ne[0] or ns[1] == ne[1]:
+            continue
+        w = wire_by_id[wid]
+        sd = start_d.get(wid)
+        ed = end_d.get(wid)
+        if _wire_is_h(w.start, w.end):
+            if sd is not None and ed is None:
+                elbow = (ns[0], ne[1])
+                updates[wid] = (elbow, ne)
+                _add_stub(ns, elbow)
+            else:
+                elbow = (ne[0], ns[1])
+                updates[wid] = (ns, elbow)
+                _add_stub(elbow, ne)
+        elif _wire_is_v(w.start, w.end):
+            if sd is not None and ed is None:
+                elbow = (ne[0], ns[1])
+                updates[wid] = (elbow, ne)
+                _add_stub(ns, elbow)
+            else:
+                elbow = (ns[0], ne[1])
+                updates[wid] = (ns, elbow)
+                _add_stub(elbow, ne)
+        else:
+            elbow = (ne[0], ns[1])
+            updates[wid] = (ns, elbow)
+            _add_stub(elbow, ne)
 
     # Keep directly dragged wires connected to fixed component pins via orthogonal stubs.
     for wid, (dx, dy) in wire_deltas.items():
@@ -1311,6 +1347,8 @@ class ComponentItem(QGraphicsItem):
         if self.comp.value:
             val = self.comp.value if len(self.comp.value) <= 18 else self.comp.value[:16] + "…"
             return f"{self.comp.id}\n{val}"
+        if self.comp.model_name:
+            return f"{self.comp.id}\n{self.comp.model_name}"
         if self.comp.verilog_path:
             return f"{self.comp.id}\n{Path(self.comp.verilog_path).name}"
         return self.comp.id
@@ -1527,6 +1565,7 @@ class SchematicScene(QGraphicsScene):
         self._preview_path.setZValue(10)
         self._ghost_item: Optional[_GhostSymbolItem] = None
         self._last_cursor_pt: tuple[int, int] = (0, 0)
+        self._snap_target: Optional[tuple[tuple[int, int], str]] = None
         self._drag_starts: dict[str, tuple[int, int]] = {}
         self._wire_drag_starts: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
         self._drag_press_pos: Optional[tuple[float, float]] = None
@@ -1610,6 +1649,9 @@ class SchematicScene(QGraphicsScene):
 
     def _clear_preview(self) -> None:
         self._clear_stub_preview()
+        if self._snap_target is not None:
+            self._snap_target = None
+            self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
         self._preview_path.setPath(QPainterPath())
         if self._preview_path.scene() is self:
             self.removeItem(self._preview_path)
@@ -1725,17 +1767,30 @@ class SchematicScene(QGraphicsScene):
             y += step
 
     def drawForeground(self, p: QPainter, _rect: QRectF) -> None:  # noqa: N802
-        if not self._junctions:
+        if not self._junctions and self._snap_target is None:
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(JUNCTION_COLOR))
-        for pt in self._junctions:
-            p.drawEllipse(QPointF(pt[0], pt[1]), 3.5, 3.5)
+        if self._junctions:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(JUNCTION_COLOR))
+            for pt in self._junctions:
+                p.drawEllipse(QPointF(pt[0], pt[1]), 3.5, 3.5)
+        if self._snap_target is not None:
+            pt, kind = self._snap_target
+            col = QColor("#70e000") if kind == "pin" else WIRE_PREVIEW
+            p.setPen(QPen(col, 1.8))
+            p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 45)))
+            p.drawEllipse(QPointF(pt[0], pt[1]), 6.5, 6.5)
 
-    def _hit_pin(self, scene_pos: QPointF, tol: float = 8.0) -> Optional[tuple[int, int]]:
+    def _pin_hit_tolerance(self) -> float:
+        if self.views():
+            scale = max(0.25, float(self.views()[0].transform().m11()))
+            return max(10.0, 14.0 / scale)
+        return 10.0
+
+    def _hit_pin(self, scene_pos: QPointF, tol: Optional[float] = None) -> Optional[tuple[int, int]]:
         best = None
-        best_d = tol
+        best_d = self._pin_hit_tolerance() if tol is None else tol
         for c in self.doc.components:
             for pin in self.doc.effective_pins(c):
                 wx, wy = c.pin_world_pos(pin)
@@ -1818,6 +1873,7 @@ class SchematicScene(QGraphicsScene):
                     position=gpt,
                     rotation_deg=self.place_rotation,
                     mirrored=self.place_mirrored,
+                    model_name=_default_model_name(self.place_symbol_id),
                 )
                 self.undo_stack.push(AddComponentCommand(self.doc, comp, self.rebuild))
                 self.set_error_components(set())
@@ -1968,8 +2024,17 @@ class SchematicScene(QGraphicsScene):
             pin_pt = self._hit_pin(pos)
             gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
             self._last_cursor_pt = gpt
-            if self.mode == "wire" and self.wire_start is not None:
-                self._update_wire_preview(gpt)
+            if self.mode == "wire":
+                new_snap: Optional[tuple[tuple[int, int], str]] = None
+                if pin_pt is not None:
+                    new_snap = (pin_pt, "pin")
+                elif self._hit_wire_point(gpt):
+                    new_snap = (gpt, "wire")
+                if new_snap != self._snap_target:
+                    self._snap_target = new_snap
+                    self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
+                if self.wire_start is not None:
+                    self._update_wire_preview(gpt)
                 event.accept()
                 return
             if self.mode == "place":
@@ -2109,6 +2174,44 @@ class SchematicScene(QGraphicsScene):
             self.undo_stack.push(DeleteItemsCommand(self.doc, comp_ids, wire_ids, self.rebuild))
 
 
+_VK_SHORTCUTS = {
+    0x52: "R",  # Windows VK_R
+    0x4D: "M",  # Windows VK_M
+    0x57: "W",  # Windows VK_W
+    0x46: "F",  # Windows VK_F
+}
+_KEY_SHORTCUTS = {
+    Qt.Key.Key_R: "R",
+    Qt.Key.Key_M: "M",
+    Qt.Key.Key_W: "W",
+    Qt.Key.Key_F: "F",
+}
+# Cross-platform fallback for Persian / Arabic QWERTY physical key positions.
+_TEXT_SHORTCUTS = {
+    "r": "R", "R": "R", "ق": "R",
+    "m": "M", "M": "M", "پ": "M", "ئ": "M", "ة": "M",
+    "w": "W", "W": "W", "ص": "W",
+    "f": "F", "F": "F", "ب": "F",
+}
+
+
+def resolve_canvas_shortcut(event) -> Optional[str]:
+    """Resolve physical canvas shortcuts (R/M/W/F) independent of keyboard layout."""
+    mods = event.modifiers()
+    if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+        return None
+    hit = _KEY_SHORTCUTS.get(event.key())
+    if hit is not None:
+        return hit
+    vk = int(event.nativeVirtualKey()) if hasattr(event, "nativeVirtualKey") else 0
+    if vk in _VK_SHORTCUTS:
+        return _VK_SHORTCUTS[vk]
+    txt = event.text() if hasattr(event, "text") else ""
+    if txt:
+        return _TEXT_SHORTCUTS.get(txt)
+    return None
+
+
 class SchematicView(QGraphicsView):
     def __init__(self, scene: SchematicScene, parent=None) -> None:
         super().__init__(scene, parent)
@@ -2191,28 +2294,59 @@ class SchematicView(QGraphicsView):
             sc: SchematicScene = self.scene()  # type: ignore[assignment]
             if was_panning:
                 self._sync_mode_cursor(sc.mode, sc.place_symbol_id or "")
-            else:
+            elif sc.mode != "select":
                 sc.cancel_right_click()
+            else:
+                self._show_item_context_menu(event.position(), event.globalPosition().toPoint())
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def _show_item_context_menu(self, view_pos: QPointF, global_pos) -> None:
+        sc: SchematicScene = self.scene()  # type: ignore[assignment]
+        scene_pos = self.mapToScene(view_pos.toPoint())
+        item = sc.itemAt(scene_pos, self.transform())
+        if not isinstance(item, (ComponentItem, WireItem)):
+            return
+        if not item.isSelected():
+            sc.clearSelection()
+            item.setSelected(True)
+        menu = QMenu(self)
+        if isinstance(item, ComponentItem):
+            menu.addAction("Rotate 90° CW (R)", lambda: sc.rotate_selection_or_preview(90))
+            menu.addAction("Rotate 90° CCW (Shift+R)", lambda: sc.rotate_selection_or_preview(-90))
+            menu.addAction("Mirror (M)", sc.mirror_selection_or_preview)
+            menu.addAction("Properties...", lambda: sc.double_clicked_item.emit(item))
+            menu.addSeparator()
+            menu.addAction("Delete (Del)", sc.delete_selection)
+        else:
+            menu.addAction("Edit Net Label...", lambda: sc.double_clicked_item.emit(item))
+            menu.addSeparator()
+            menu.addAction("Delete (Del)", sc.delete_selection)
+        menu.exec(global_pos)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         sc: SchematicScene = self.scene()  # type: ignore[assignment]
         key = event.key()
         if key == Qt.Key.Key_Escape:
             sc.set_mode("select")
-        elif key in (Qt.Key.Key_Tab, Qt.Key.Key_Space) and sc.mode == "wire":
+            return
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_Space) and sc.mode == "wire":
             sc.flip_wire_bend()
-        elif key == Qt.Key.Key_R:
-            sc.rotate_selection_or_preview(90)
-        elif key == Qt.Key.Key_M:
-            sc.mirror_selection_or_preview()
-        elif key == Qt.Key.Key_W:
-            sc.set_mode("wire")
-        elif key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            return
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             sc.delete_selection()
-        elif key == Qt.Key.Key_F:
+            return
+
+        shortcut = resolve_canvas_shortcut(event)
+        if shortcut == "R":
+            delta = -90 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 90
+            sc.rotate_selection_or_preview(delta)
+        elif shortcut == "M":
+            sc.mirror_selection_or_preview()
+        elif shortcut == "W":
+            sc.set_mode("wire")
+        elif shortcut == "F":
             self.fit_all()
         else:
             super().keyPressEvent(event)
@@ -2237,8 +2371,12 @@ def _hint_for_error(text: str) -> str:
         return "Part of the circuit isn't grounded or two voltage sources fight each other. Check for missing Ground (GND), unconnected pins, or shorted supplies."
     if "no convergence" in low or "gmin stepping" in low or "source stepping" in low:
         return "The solver couldn't find a starting voltage. Switch Solver to 'Convergence Assist (Gmin)' and click Retry Sim."
+    if "missing_model" in low or "requires a spice model" in low:
+        return "Set a Model name in the Inspector (e.g. 1N4148, 1N4007, 2N2222, 2N7000, SW_IDEAL)."
+    if "error on line" in low or "circuit not parsed" in low or "too few parameters" in low:
+        return "Check the highlighted component's value or SPICE model name in the Inspector."
     if "unable to find definition of model" in low or "unknown model" in low:
-        return "The selected part model name wasn't found. Try a standard name like 1N4148, 2N2222, or 2N7000."
+        return "The selected part model name wasn't found. Try a standard name like 1N4148, 1N4007, 2N2222, 2N7000, or SW_IDEAL."
     if "floating pin" in low or "floating_pin" in low:
         return "A component pin isn't wired to anything. Connect the highlighted pin with the Wire tool (W)."
     if "missing_ground" in low or "missing a ground" in low:
@@ -2309,12 +2447,13 @@ def parse_console_diagnostics(output_text: str, doc: Optional[SchematicDoc] = No
         elif line.startswith("Error:") or any(
             k in low for k in (
                 "timestep too small", "singular matrix", "no convergence",
-                "unable to find definition of model",
+                "unable to find definition of model", "error on line", "circuit not parsed",
             )
         ):
+            clean_msg = re.sub(r"^(?:Error:\s*)+", "", line, flags=re.IGNORECASE).strip() or line
             cids = []
             for tok in re.findall(
-                r'(?:trouble with (?:node )?|check node |definition of model )"?([A-Za-z0-9_.\[\]-]+)"?',
+                r'(?:trouble with (?:node )?|check node |definition of model |error on line \d+(?: or its substitute)?\s*:\s*)"?([A-Za-z0-9_.\[\]-]+)"?',
                 line,
                 flags=re.IGNORECASE,
             ):
@@ -2324,15 +2463,15 @@ def parse_console_diagnostics(output_text: str, doc: Optional[SchematicDoc] = No
                 for cid in model_to_comps.get(clean, []):
                     if cid not in cids:
                         cids.append(cid)
-            key = ("SIM_ERROR", line, tuple(cids))
+            key = ("SIM_ERROR", clean_msg, tuple(cids))
             if key not in seen:
                 seen.add(key)
                 issues.append(ConsoleIssue(
                     severity="ERROR",
                     code="SIM_ERROR",
-                    message=line,
+                    message=clean_msg,
                     comp_ids=cids,
-                    hint=_hint_for_error(line),
+                    hint=_hint_for_error(clean_msg),
                 ))
     return issues
 
@@ -3080,6 +3219,8 @@ class SchematicEditorWindow(QMainWindow):
                 if it.data(Qt.ItemDataRole.UserRole) == symbol_id:
                     self.sym_list.setCurrentItem(it)
                     break
+        if mode in ("place", "wire"):
+            self.view.setFocus()
 
     # ---- Docks ----
 
@@ -4571,6 +4712,10 @@ class SchematicEditorWindow(QMainWindow):
             for extra in (
                 str(ROOT / "bin"),
                 str(ROOT / "verilator" / "bin"),
+                "C:/msys64/ucrt64/bin",
+                "D:/msys64/ucrt64/bin",
+                "C:/msys64/mingw64/bin",
+                "D:/msys64/mingw64/bin",
                 "C:/tools/msys64/mingw64/bin",
                 "D:/Program-Files/verilator/oss-cad-suite/bin",
             ):
@@ -4579,6 +4724,10 @@ class SchematicEditorWindow(QMainWindow):
             env.insert("PATH", cur_path)
             for scripts in (
                 ROOT / "share" / "ngspice" / "scripts",
+                Path("C:/msys64/ucrt64/share/ngspice/scripts"),
+                Path("D:/msys64/ucrt64/share/ngspice/scripts"),
+                Path("C:/msys64/mingw64/share/ngspice/scripts"),
+                Path("D:/msys64/mingw64/share/ngspice/scripts"),
                 Path("C:/tools/msys64/mingw64/share/ngspice/scripts"),
             ):
                 if scripts.is_dir() and not env.contains("SPICE_SCRIPTS"):

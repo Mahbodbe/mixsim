@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
 import math
+import operator
 import os
 import re
 import struct
@@ -972,6 +974,7 @@ def decimate_minmax_np(
     if count <= max_buckets * 2:
         return xs, ys
 
+    # Fast O(N) C-level block min/max when sample spacing is nearly uniform (~2-3 ms for 2M pts).
     stride = count // max_buckets
     if stride >= 2 and count >= 64:
         step = max(1, count // 64)
@@ -1119,8 +1122,51 @@ def _trapezoid(y: np.ndarray, x: np.ndarray) -> float:
     return float(np.trapezoid(y, x)) if hasattr(np, "trapezoid") else float(np.trapz(y, x))
 
 
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_eval_ast(node: ast.AST, env: dict[str, object]):
+    if isinstance(node, ast.Expression):
+        return _safe_eval_ast(node.body, env)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, complex)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env or callable(env[node.id]):
+            raise ValueError(f"Unknown identifier: {node.id}")
+        return env[node.id]
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARYOPS:
+        return _SAFE_UNARYOPS[type(node.op)](_safe_eval_ast(node.operand, env))
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+        return _SAFE_BINOPS[type(node.op)](
+            _safe_eval_ast(node.left, env), _safe_eval_ast(node.right, env)
+        )
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if node.keywords:
+            raise ValueError("Keyword arguments are not supported in expressions")
+        fn = env.get(node.func.id)
+        if not callable(fn):
+            raise ValueError(f"Unknown function: {node.func.id}")
+        args = [_safe_eval_ast(a, env) for a in node.args]
+        return fn(*args)
+    raise ValueError(f"Unsupported expression syntax: {type(node).__name__}")
+
+
 def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarray]:
-    """Evaluate waveform math expression against loaded WaveformData."""
+    """Evaluate waveform math expression against loaded WaveformData safely via AST.
+
+    Preserves complex values (real + 1j*imag) for .ac sweeps so expressions like
+    ``dB20(abs(V(out)))`` and ``phase(V(out))`` produce exact Bode curves.
+    """
     scale = wf.scale
     if scale is None:
         raise ValueError("No scale vector loaded")
@@ -1130,7 +1176,6 @@ def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarra
         return _trapezoid(v, t)
 
     env: dict[str, object] = {
-        "__builtins__": {},
         "pi": math.pi,
         "abs": np.abs,
         "mag": np.abs,
@@ -1194,7 +1239,11 @@ def eval_math_expr(expr: str, wf: WaveformData) -> tuple[bool, float | np.ndarra
         flags=re.IGNORECASE,
     )
     py_expr = py_expr.replace("^", "**")
-    res = eval(py_expr, env, {})  # noqa: S307 - restricted empty builtins
+    try:
+        tree = ast.parse(py_expr, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid expression syntax: {exc.msg}") from None
+    res = _safe_eval_ast(tree, env)
     if isinstance(res, np.ndarray):
         return False, np.asarray(res)
     return True, float(np.real(res))

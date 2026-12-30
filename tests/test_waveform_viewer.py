@@ -47,6 +47,16 @@ def test_decimate_minmax_mix04() -> None:
     assert max_gap < 0.002, f"unexpected horizontal gap in decimated waveform: {max_gap}"
     assert float(np.min(dy2)) < -0.99 and float(np.max(dy2)) > 0.99
 
+    # Regression: non-multiple count/max_buckets must never collapse tail samples into a flat shelf.
+    for count, buckets in ((5066, 850), (2999, 1000)):
+        xt = np.linspace(0.0, 25e-3, count, dtype=np.float64)
+        yt = 5.0 * (1.0 - np.exp(-xt / 1e-3))
+        dxt, dyt = wv.decimate_minmax_np(xt, yt, 0.0, 25e-3, buckets)
+        assert len(dxt) <= buckets * 2
+        # Tail bucket must sit within 1 bucket width of tstop, never ~16-33% behind.
+        assert abs(float(dxt[-1]) - 25e-3) < (25e-3 / buckets) * 1.5
+        assert abs(float(dyt[-1]) - float(yt[-1])) < 0.05
+
 
 def test_fft_thd_ana04() -> None:
     n = 16384
@@ -93,7 +103,15 @@ def test_complex_ac_math_and_si_suffixes() -> None:
 
     is_sc, val = wv.eval_math_expr("2k + 500", wf)
     assert is_sc and abs(val - 2500.0) < 1e-9
-    print("OK: complex AC Bode expressions (dB20, phase) and SI suffixes")
+
+    # Unsafe / non-math Python constructs must be rejected by the AST evaluator.
+    for bad in ("().__class__.__base__.__subclasses__()", "__import__('os').system('echo hi')", "[x for x in (1,2)]"):
+        try:
+            wv.eval_math_expr(bad, wf)
+            raise AssertionError(f"Unsafe expression should have been rejected: {bad}")
+        except ValueError:
+            pass
+    print("OK: complex AC Bode expressions (dB20, phase), SI suffixes, and safe AST sandbox")
 
 
 def test_digital_bus_grouping_and_radix() -> None:

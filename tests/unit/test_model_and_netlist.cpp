@@ -148,6 +148,9 @@ TEST_CASE("parse_spice_number handles SPICE suffixes and MHz vs mHz", "[unit][co
     CHECK(*parse_spice_number("47u") == Approx(47e-6));
     CHECK(*parse_spice_number("10n") == Approx(10e-9));
     CHECK(*parse_spice_number("100p") == Approx(100e-12));
+    CHECK(*parse_spice_number("10f") == Approx(10e-15));
+    CHECK(*parse_spice_number("10fF") == Approx(10e-15));
+    CHECK(*parse_spice_number("2farad") == Approx(2.0));
     CHECK(*parse_spice_number("1Meg") == Approx(1e6));
     CHECK(*parse_spice_number("10MHz") == Approx(10e6));
     CHECK(*parse_spice_number("10mHz") == Approx(10e-3));
@@ -286,4 +289,37 @@ TEST_CASE("Step 2.3 & 2.4: Smart Bridge Injector and automatic tmax calculation"
     CHECK(res.spice_text.find("adc_bridge(in_low=1.5 in_high=3 rise_delay=1e-09 fall_delay=2e-09)") != std::string::npos);
     CHECK(res.spice_text.find("dac_bridge(out_low=0.1 out_high=3.3 t_rise=2e-09 t_fall=3e-09)") != std::string::npos);
     CHECK(res.spice_text.find("Rbrg_d2a_") != std::string::npos);
+}
+
+TEST_CASE("Semiconductor missing model validation and built-in default model cards", "[unit][core][netlist]") {
+    SchematicDocument doc;
+    doc.title = "Diode Model Check";
+    doc.symbols = {
+        make_two_pin_symbol("V", "V"),
+        make_two_pin_symbol("D", "D"),
+        make_two_pin_symbol("R", "R"),
+        make_gnd_symbol(),
+    };
+    doc.components = {
+        {"V1", "V", "5", {0, 0}, 0, false, "", "", "", {}, {}},
+        {"D1", "D", "", {40, 0}, 0, false, "", "", "", {}, {}},
+        {"R1", "R", "1k", {80, 0}, 0, false, "", "", "", {}, {}},
+        {"G1", "GND", "", {0, 0}, 0, false, "", "", "", {}, {}},
+    };
+    doc.wires = {{"wg", {120, 0}, {120, 40}, "GND"}};
+    doc.directives = {SimulationDirective::make_op()};
+
+    auto missing = compile_netlist(doc);
+    REQUIRE_FALSE(missing.ok);
+    REQUIRE(has_diag(missing, DiagnosticCode::MissingModel));
+    auto it = std::find_if(missing.diagnostics.begin(), missing.diagnostics.end(),
+        [](const CompileDiagnostic& d) { return d.code == DiagnosticCode::MissingModel; });
+    REQUIRE(it != missing.diagnostics.end());
+    CHECK(it->component_id == "D1");
+
+    // Setting a built-in model name auto-emits the standard .model card.
+    doc.components[1].model_name = "1N4148";
+    auto ok_res = compile_netlist(doc);
+    REQUIRE(ok_res.ok);
+    CHECK(ok_res.spice_text.find(".model 1N4148 D(") != std::string::npos);
 }
