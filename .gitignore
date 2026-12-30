@@ -1,0 +1,46 @@
+# Build artifacts
+build/
+dist/
+out/
+Testing/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+install_manifest.txt
+
+# Verilator generated output
+obj_dir/
+**/obj_dir/
+
+# Compiled binaries & libraries
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.a
+*.lib
+*.obj
+*.o
+
+# Simulation outputs
+*.raw
+*.vcd
+*.mxsw
+result.bin
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDEs & OS
+.vscode/
+.idea/
+*.user
+*.swp
+.DS_Store
+Thumbs.db
