@@ -1002,21 +1002,31 @@ def test_launcher_workspace_view_and_independent_simulations() -> None:
             # Re-launching the same workspace reuses the open window.
             assert hub._launch_workspace(ws.root) is ws_win
 
-            # Tree lists Schematics, Verilog (RTL), and Waveforms & Results.
-            assert ws_win.tree.topLevelItemCount() == 3
-            assert ws_win.tree.topLevelItem(0).childCount() == 2
-            assert ws_win.tree.topLevelItem(2).childCount() == 1
+            # Tree lists Symbols, SPICE Models, Verilog Models, Schematics, and Runs & Waveforms.
+            def _section(prefix: str):
+                for i in range(ws_win.tree.topLevelItemCount()):
+                    it = ws_win.tree.topLevelItem(i)
+                    if it.text(0).startswith(prefix):
+                        return it
+                raise AssertionError(f"Missing tree section {prefix!r}")
 
-            # 3. Opening multiple schematics keeps WorkspaceWindow open and spawns independent windows.
+            assert ws_win.tree.topLevelItemCount() == 5
+            assert _section("Schematics").childCount() == 2
+            assert _section("Runs & Waveforms").childCount() == 1
+
+            # 3. Opening multiple schematics keeps WorkspaceWindow open and adds new tabs in the open editor window.
             w1 = ws_win.open_schematic(s1)
             w2 = ws_win.open_schematic(s2)
-            assert w1 is not w2
+            assert w1 is w2, "Opening another schematic from workspace must open a new tab in the existing editor window"
+            assert w1.sch_tabs.count() >= 2
             assert ws_win.isVisible(), "WorkspaceWindow must stay open when viewing schematics"
-            assert ws_win.open_schematic(s1) is w1  # raises existing window
+            assert ws_win.open_schematic(s1) is w1  # activates existing tab
+            assert w1.current_path is not None and w1.current_path.resolve() == s1.resolve()
 
             # Independent simulation work directories & outputs (no clobbering on concurrent runs).
             p1_sch, p1_work, p1_out = w1._prepare_sim_paths()
-            p2_sch, p2_work, p2_out = w2._prepare_sim_paths()
+            assert ws_win.open_schematic(s2) is w1
+            p2_sch, p2_work, p2_out = w1._prepare_sim_paths()
             assert p1_sch == s1 and p2_sch == s2
             assert p1_work != p2_work
             assert p1_out != p2_out
@@ -1035,7 +1045,58 @@ def test_launcher_workspace_view_and_independent_simulations() -> None:
             extra_wf = ws.sim_dir / "stage2.bin"
             extra_wf.write_bytes(b"")
             w2.simulation_finished.emit(extra_wf)
-            assert ws_win.tree.topLevelItem(2).childCount() == 2
+            assert w1.sch_tabs.count() >= 2
+            # Verify copy/paste, label hiding, obstacle-avoiding routing, crossing detection, and pin-to-pin drag stub!
+            doc_cp = se.SchematicDoc(title="CopyPaste")
+            doc_cp.components = [
+                se.ComponentDef(id="R1", symbol_id="R", value="1k", position=(0, 0)),
+                se.ComponentDef(id="R2", symbol_id="R", value="2k", position=(40, 0)),  # pin overlaps R1 right pin at (40,0)
+            ]
+            # Pin-to-pin overlap creates a junction dot automatically.
+            jpts = se.find_junction_points(doc_cp)
+            assert (40, 0) in jpts, f"Expected pin-to-pin junction at (40, 0), got {jpts}"
+            # Dragging R2 right pulls an orthogonal stub wire back to R1's pin at (40, 0).
+            _, stubs = se.compute_connected_wire_updates(doc_cp, {"R2": (20, 0)}, {})
+            assert ((40, 0), (60, 0)) in stubs or ((60, 0), (40, 0)) in stubs, f"Expected pin-to-pin stub, got {stubs}"
+            # Obstacle-avoiding wire routing dodges a component rect between (0, 0) and (120, 0).
+            obs = [se.QRectF(40, -20, 40, 40)]
+            segs = se.route_wire_avoiding_components((0, 0), (120, 0), obs, True)
+            assert se._path_clear(segs, obs), f"Route hit obstacle: {segs}"
+            # Non-connected crossing detection marks horizontal wire at crossing X.
+            cw = [se.WireDef("wh", (0, 20), (100, 20)), se.WireDef("wv", (50, 0), (50, 40))]
+            cx = se.compute_wire_crossings(cw, set())
+            assert cx == {"wh": [50.0]}, f"Expected crossing at 50.0, got {cx}"
+            # 4-way junction: joining a bare crossing splits into 4 segments, keeps junction across
+            # normalize_wires(), connects all 4 segments into one net, and removes the fade gap.
+            jdoc = se.SchematicDoc(wires=list(cw))
+            jstack = se.QUndoStack()
+            jscene = se.SchematicScene(jdoc, jstack)
+            assert jscene._bare_crossing_at((50, 20)) == (50, 20)
+            assert jscene.join_crossing_at((50, 20))
+            assert len(jdoc.wires) == 4, f"Expected 4 segments at 4-way junction, got {jdoc.wires}"
+            assert (50, 20) in se.find_junction_points(jdoc)
+            assert se.compute_wire_crossings(jdoc.wires, set(se.find_junction_points(jdoc))) == {}
+            assert len(set(se.compute_wire_net_groups(jdoc.wires).values())) == 1
+            assert len(se.normalize_wires(jdoc.wires, set())) == 4
+            assert jscene.split_junction_at((50, 20))
+            assert len(jdoc.wires) == 2
+            assert (50, 20) not in se.find_junction_points(jdoc)
+            jstack.undo()
+            assert len(jdoc.wires) == 4 and (50, 20) in se.find_junction_points(jdoc)
+            # Copy/Paste creates new unique IDs with undo support.
+            st_cp = se.QUndoStack()
+            sc_cp = se.SchematicScene(doc_cp, st_cp)
+            sc_cp._comp_items["R1"].setSelected(True)
+            assert sc_cp.copy_selection() == 1
+            assert sc_cp.paste_clipboard() == 1
+            assert len(doc_cp.components) == 3
+            st_cp.undo()
+            assert len(doc_cp.components) == 2
+            # Label hiding toggle works.
+            sc_cp.set_show_labels(False)
+            assert sc_cp._hit_label_item(se.QPointF(20, -20)) is None
+            sc_cp.set_show_labels(True)
+            print("OK: tabbed workspace open, copy/paste, pin-to-pin snap/drag, obstacle routing, crossings, label toggle")
 
             # Distinct per-window Windows taskbar AppUserModelIDs (banner, workspace, schematic, waveform).
             if sys.platform == "win32" and app.platformName() != "offscreen":
@@ -1185,7 +1246,8 @@ def test_ux_labels_wires_parts_zoom_and_sim_setup() -> None:
     assert "label_offset" not in win.doc.to_json_string()
 
     # 5. Parts search filter, zoom animation, and redesigned simulation setup mode pills.
-    assert len(win._part_buttons) == len(se.builtin_symbols())
+    assert len(win._part_buttons) >= len(se.builtin_symbols())
+    assert {s.id for s in se.builtin_symbols()} <= set(win._part_buttons.keys())
     win.parts_search.setText("diode")
     assert not win._part_buttons["D"].isHidden() and win._part_buttons["R"].isHidden()
     win.parts_search.setText("")

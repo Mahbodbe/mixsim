@@ -2,11 +2,15 @@
 
 #include "sim/engine_interface.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -117,6 +121,11 @@ struct DigitalTrack {
     }
 };
 
+struct BusInfo {
+    std::string name;
+    std::vector<std::string> bits_msb_first;
+};
+
 class WaveformStore {
 public:
     static constexpr std::array<char, 4> kMagic{'M', 'X', 'S', 'W'};
@@ -127,8 +136,45 @@ public:
         analog_index_.clear();
         digital_.clear();
         digital_index_.clear();
+        aliases_.clear();
+        alias_to_raw_.clear();
+        buses_.clear();
+        user_labels_.clear();
+        analysis_mode_.clear();
         scale_index_ = kNoScale;
         plot_name_.clear();
+    }
+
+    void add_user_label(std::string label) {
+        if (label.empty()) return;
+        for (const auto& existing : user_labels_) {
+            if (existing == label) return;
+        }
+        user_labels_.push_back(std::move(label));
+    }
+    [[nodiscard]] const std::vector<std::string>& user_labels() const noexcept { return user_labels_; }
+
+    void set_analysis_mode(std::string mode) { analysis_mode_ = std::move(mode); }
+    [[nodiscard]] const std::string& analysis_mode() const noexcept { return analysis_mode_; }
+
+    void set_alias(const std::string& raw_name, const std::string& alias) {
+        if (raw_name.empty() || alias.empty()) return;
+        aliases_[raw_name] = alias;
+        alias_to_raw_[alias] = raw_name;
+    }
+
+    [[nodiscard]] const std::map<std::string, std::string>& aliases() const noexcept { return aliases_; }
+
+    void set_bus(const std::string& bus_name, std::vector<std::string> bits_msb_first) {
+        if (bus_name.empty() || bits_msb_first.empty()) return;
+        buses_[bus_name] = BusInfo{bus_name, std::move(bits_msb_first)};
+    }
+
+    [[nodiscard]] const std::map<std::string, BusInfo>& buses() const noexcept { return buses_; }
+
+    [[nodiscard]] std::string resolve_alias(const std::string& name_or_alias) const {
+        if (auto it = alias_to_raw_.find(name_or_alias); it != alias_to_raw_.end()) return it->second;
+        return name_or_alias;
     }
 
     void set_plot_name(std::string name) { plot_name_ = std::move(name); }
@@ -179,6 +225,21 @@ public:
         analog_[trace_idx].append(re, im);
     }
 
+    // Remove the first sample from every analog trace (cleans ngspice-45.2's uninitialized
+    // leading v-sweep/i-sweep=0.0 point emitted before the first .dc sweep step).
+    void drop_first_analog_sample() {
+        for (auto& t : analog_) {
+            if (t.empty()) continue;
+            ChunkedColumn<double> new_re, new_im;
+            for (std::size_t i = 1; i < t.real.size(); ++i) new_re.push_back(t.real[i]);
+            t.real = std::move(new_re);
+            if (t.is_complex) {
+                for (std::size_t i = 1; i < t.imag.size(); ++i) new_im.push_back(t.imag[i]);
+                t.imag = std::move(new_im);
+            }
+        }
+    }
+
     void add_digital_event(std::size_t track_idx, double time, LogicState state) {
         digital_[track_idx].append(time, state);
     }
@@ -189,6 +250,12 @@ public:
     [[nodiscard]] const AnalogTrace* find_analog(const std::string& name) const noexcept {
         if (auto it = analog_index_.find(name); it != analog_index_.end()) {
             return &analog_[it->second];
+        }
+        const std::string resolved = resolve_alias(name);
+        if (resolved != name) {
+            if (auto it = analog_index_.find(resolved); it != analog_index_.end()) {
+                return &analog_[it->second];
+            }
         }
         // Accept both "v(node)" and bare "node" (ngspice reports bare node names in SendInitData).
         if (name.size() > 3 && (name[0] == 'v' || name[0] == 'V') && name[1] == '(' && name.back() == ')') {
@@ -203,6 +270,12 @@ public:
     [[nodiscard]] const DigitalTrack* find_digital(const std::string& name) const noexcept {
         if (auto it = digital_index_.find(name); it != digital_index_.end()) {
             return &digital_[it->second];
+        }
+        const std::string resolved = resolve_alias(name);
+        if (resolved != name) {
+            if (auto it = digital_index_.find(resolved); it != digital_index_.end()) {
+                return &digital_[it->second];
+            }
         }
         return nullptr;
     }
@@ -295,20 +368,48 @@ public:
         }
 
         if (!out) throw std::runtime_error("Write error on waveform output: " + path);
+
+        // Optional backward-compatible sidecar metadata for signal/bus aliases, labels, and mode.
+        if (!aliases_.empty() || !buses_.empty() || !user_labels_.empty() || !analysis_mode_.empty()) {
+            nlohmann::ordered_json meta;
+            meta["version"] = 1;
+            nlohmann::ordered_json ja = nlohmann::ordered_json::object();
+            for (const auto& [k, v] : aliases_) ja[k] = v;
+            meta["aliases"] = std::move(ja);
+            nlohmann::ordered_json jb = nlohmann::ordered_json::object();
+            for (const auto& [k, v] : buses_) jb[k] = v.bits_msb_first;
+            meta["buses"] = std::move(jb);
+            if (!user_labels_.empty()) meta["user_labels"] = user_labels_;
+            if (!analysis_mode_.empty()) meta["analysis_mode"] = analysis_mode_;
+            std::ofstream mout(path + ".meta.json", std::ios::binary | std::ios::trunc);
+            if (mout) mout << meta.dump(2) << "\n";
+        }
     }
 
     void load_binary(const std::string& path) {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) throw std::runtime_error("Failed to open waveform input: " + path);
+        const std::streampos end_pos = in.tellg();
+        if (end_pos < 0) throw std::runtime_error("Cannot determine waveform file size: " + path);
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        in.seekg(0, std::ios::beg);
 
+        auto remaining = [&]() -> uint64_t {
+            const std::streampos cur = in.tellg();
+            if (cur < 0 || static_cast<uint64_t>(cur) > file_size) return 0;
+            return file_size - static_cast<uint64_t>(cur);
+        };
         auto read_pod = [&](auto& v) {
-            if (!in.read(reinterpret_cast<char*>(&v), sizeof(v))) {
+            if (remaining() < sizeof(v) || !in.read(reinterpret_cast<char*>(&v), sizeof(v))) {
                 throw std::runtime_error("Truncated waveform file: " + path);
             }
         };
         auto read_str = [&]() {
             uint32_t len = 0;
             read_pod(len);
+            if (len > remaining()) {
+                throw std::runtime_error("Corrupt waveform string length: " + path);
+            }
             std::string s(len, '\0');
             if (len && !in.read(s.data(), len)) {
                 throw std::runtime_error("Truncated waveform string: " + path);
@@ -330,6 +431,11 @@ public:
         uint32_t n_analog = 0, n_digital = 0;
         read_pod(n_analog);
         read_pod(n_digital);
+        // Each trace requires at least 4 (name len) + 1 (flags) + 8 (count) bytes.
+        if (static_cast<uint64_t>(n_analog) > remaining() / 13 ||
+            static_cast<uint64_t>(n_digital) > remaining() / 12) {
+            throw std::runtime_error("Corrupt waveform trace count: " + path);
+        }
 
         for (uint32_t i = 0; i < n_analog; ++i) {
             std::string name = read_str();
@@ -337,8 +443,13 @@ public:
             read_pod(flags);
             uint64_t count = 0;
             read_pod(count);
-            auto& t = ensure_analog(name, (flags & 1u) != 0, (flags & 2u) != 0);
-            std::vector<double> tmp(count);
+            const bool is_complex = (flags & 2u) != 0;
+            const uint64_t bytes_per_sample = is_complex ? (2 * sizeof(double)) : sizeof(double);
+            if (count > remaining() / bytes_per_sample) {
+                throw std::runtime_error("Corrupt analog sample count: " + path);
+            }
+            auto& t = ensure_analog(name, (flags & 1u) != 0, is_complex);
+            std::vector<double> tmp(static_cast<std::size_t>(count));
             if (count && !in.read(reinterpret_cast<char*>(tmp.data()),
                                   static_cast<std::streamsize>(count * sizeof(double)))) {
                 throw std::runtime_error("Truncated analog real data: " + path);
@@ -357,11 +468,37 @@ public:
             std::string name = read_str();
             uint64_t count = 0;
             read_pod(count);
+            if (count > remaining() / sizeof(DigitalEvent)) {
+                throw std::runtime_error("Corrupt digital event count: " + path);
+            }
             auto& t = ensure_digital(name);
             for (uint64_t k = 0; k < count; ++k) {
                 DigitalEvent ev{};
                 read_pod(ev);
                 t.events.push_back(ev);
+            }
+        }
+
+        // Load optional sidecar alias/bus metadata when present.
+        const std::string meta_path = path + ".meta.json";
+        if (std::filesystem::is_regular_file(meta_path)) {
+            std::ifstream min(meta_path, std::ios::binary);
+            if (min) {
+                try {
+                    auto meta = nlohmann::ordered_json::parse(min);
+                    if (meta.contains("aliases") && meta.at("aliases").is_object()) {
+                        for (auto it = meta.at("aliases").begin(); it != meta.at("aliases").end(); ++it) {
+                            set_alias(it.key(), it.value().get<std::string>());
+                        }
+                    }
+                    if (meta.contains("buses") && meta.at("buses").is_object()) {
+                        for (auto it = meta.at("buses").begin(); it != meta.at("buses").end(); ++it) {
+                            set_bus(it.key(), it.value().get<std::vector<std::string>>());
+                        }
+                    }
+                } catch (...) {
+                    // Ignore malformed optional sidecar metadata so MXSW v1 data still loads.
+                }
             }
         }
     }
@@ -377,10 +514,15 @@ public:
 private:
     static constexpr std::size_t kNoScale = static_cast<std::size_t>(-1);
     std::string plot_name_;
+    std::string analysis_mode_;
+    std::vector<std::string> user_labels_;
     std::deque<AnalogTrace> analog_;
     std::unordered_map<std::string, std::size_t> analog_index_;
     std::deque<DigitalTrack> digital_;
     std::unordered_map<std::string, std::size_t> digital_index_;
+    std::map<std::string, std::string> aliases_;
+    std::unordered_map<std::string, std::string> alias_to_raw_;
+    std::map<std::string, BusInfo> buses_;
     std::size_t scale_index_ = kNoScale;
 };
 

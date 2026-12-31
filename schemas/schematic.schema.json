@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mixsim.local/schemas/schematic.schema.json",
+  "title": "MixSim Schematic Document (v2, superset of v1)",
+  "type": "object",
+  "required": ["components", "wires"],
+  "properties": {
+    "schema_version": { "type": "integer", "enum": [1, 2], "default": 1 },
+    "revision": { "type": "integer", "minimum": 0 },
+    "title": { "type": "string" },
+    "symbols": { "type": "array", "items": { "type": "object" } },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "symbol_id", "position"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "symbol_id": { "type": "string", "minLength": 1 },
+          "value": { "type": "string" },
+          "position": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } }
+          },
+          "rotation_deg": { "type": "integer", "enum": [0, 90, 180, 270] },
+          "mirrored": { "type": "boolean" },
+          "model_name": { "type": "string" },
+          "model_card": { "type": "string" },
+          "verilog_path": { "type": "string" },
+          "params": { "type": "object", "additionalProperties": { "type": "string" } },
+          "pins": { "type": "array", "items": { "type": "object" } },
+          "bridge": { "$ref": "workspace.schema.json#/properties/default_bridge" }
+        }
+      }
+    },
+    "wires": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["start", "end"],
+        "properties": {
+          "id": { "type": "string" },
+          "start": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } }
+          },
+          "end": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } }
+          },
+          "label": { "type": "string" }
+        }
+      }
+    },
+    "directives": { "type": "array", "items": { "type": "object" } },
+    "default_bridge": { "$ref": "workspace.schema.json#/properties/default_bridge" },
+    "digital_clock_hz": { "type": "number", "minimum": 0 },
+    "waveform_aliases": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

@@ -81,6 +81,7 @@ private:
     std::string last_preset_used_;
     int convergence_attempts_ = 0;
     std::atomic<bool> bg_running_{false};
+    std::atomic<bool> bg_done_{true};
     std::atomic<bool> exit_requested_{false};
     int exit_status_ = 0;
 

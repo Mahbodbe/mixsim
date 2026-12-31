@@ -158,18 +158,18 @@ def test_gui_smoke() -> None:
     win.wf = wf
     win._populate_tree()
     win.canvas.set_waveform(wf)
-    assert win.cursor_table.rowCount() == 3  # 1 analog + 1 bus + 1 clk
+    win._apply_mode_ui()
+    assert win.prop_table.rowCount() >= 4  # transient analog stats
+    assert not win.ac_tb_act_cb.isVisible()  # AC Plot hidden in Tran mode
+    assert win.bus_tb_act_cb.isVisible()  # Bus Format shown when buses exist
     win.radix_combo.setCurrentText("bin")
     assert win.canvas.bus_radix == "bin"
     win.show()
     app.processEvents()
     stable_size = win.canvas.size()
-    stable_lbl_h = win.cursor_lbl.height()
-    for ta, tb in ((0.0, 4e-6), (1.2345e-6, 1.2345e-6), (1.1e-6, 3.9876e-6)):
-        win._update_cursor_table(ta, tb)
-        app.processEvents()
-        assert win.canvas.size() == stable_size, f"canvas resized: {stable_size} -> {win.canvas.size()}"
-        assert win.cursor_lbl.height() == stable_lbl_h, f"cursor_lbl height changed: {stable_lbl_h} -> {win.cursor_lbl.height()}"
+    win._refresh_properties_panel()
+    app.processEvents()
+    assert win.canvas.size() == stable_size, f"canvas resized: {stable_size} -> {win.canvas.size()}"
     # Window menu restores closed dock panels
     win.math_dock.close()
     assert win.math_dock.isHidden()
@@ -179,7 +179,7 @@ def test_gui_smoke() -> None:
 
     win.close()
     app.processEvents()
-    print("OK: WaveformAnalyzerWindow smoke test (buses, radix, cursor table)")
+    print("OK: WaveformAnalyzerWindow smoke test (Signal Properties, mode-adaptive UI, buses, radix)")
 
 
 def test_moving_grid_ticks() -> None:
@@ -285,23 +285,54 @@ def test_sessions_markers_zoom_history() -> None:
     win.canvas.zoom_redo()
     assert abs(win.canvas.x_min - 1e-6) < 1e-12 and abs(win.canvas.x_max - 2e-6) < 1e-12
 
-    # Dividers, groups, markers, custom bus, and per-signal radix persist through JSON session.
+    # Dividers, groups, point & line markers, custom bus, and per-signal radix persist through JSON session.
     win.entries.append(wv.WaveEntry(kind="divider", name="Timing"))
     win.entries.append(wv.WaveEntry(kind="bus", name="custom_b", members=["clk", "data[0]"], custom=True, radix="bin"))
-    win.canvas.markers["A"] = (1e-6, "Start")
-    win.canvas.markers["B"] = (3e-6, "Stop")
-    win.canvas.cursor_a, win.canvas.cursor_b = 0.5e-6, 2.5e-6
+    win.canvas.add_point_marker(1e-6, 0.5, trace="v(out)", note="Peak")
+    win.canvas.add_line_marker("v", 2e-6, note="Start")
+    win.canvas.add_line_marker("h", 0.25, note="Thresh")
     win._refresh_marker_ui()
+    assert win.marker_list.count() == 3
     sess = win.export_session_dict()
 
     win2 = wv.WaveformAnalyzerWindow()
     win2.wf = wf
     win2.apply_session_dict(sess)
     assert abs(win2.canvas.x_min - 1e-6) < 1e-12 and abs(win2.canvas.x_max - 2e-6) < 1e-12
-    assert win2.canvas.markers == {"A": (1e-6, "Start"), "B": (3e-6, "Stop")}
+    assert len(win2.canvas.point_markers) == 1 and win2.canvas.point_markers[0]["note"] == "Peak"
+    assert len(win2.canvas.line_markers) == 2
     assert any(e.kind == "divider" and e.name == "Timing" for e in win2.entries)
     assert any(e.kind == "bus" and e.custom and e.name == "custom_b" and e.radix == "bin" for e in win2.entries)
-    assert abs(win2.canvas.cursor_a - 0.5e-6) < 1e-12
+
+    # User-labeled signals appear first; unlabeled signals grouped under 'Others'.
+    wf_lbl = wv.WaveformData(
+        plot_name="tran",
+        analog=[
+            wv.AnalogTraceData("time", True, False, t),
+            wv.AnalogTraceData("v(n1)", False, False, t),
+            wv.AnalogTraceData("v(vout)", False, False, t),
+        ],
+        user_labels={"vout"},
+    )
+    entries_lbl = wv._build_default_entries(wf_lbl)
+    assert entries_lbl[0].name == "v(vout)"
+    assert entries_lbl[-1].kind == "group" and entries_lbl[-1].name == "Others"
+    assert entries_lbl[-1].children[0].name == "v(n1)"
+
+    # OP mode switches to DC Operating Point table tab and hides AC Plot dropdown.
+    wf_op = wv.WaveformData(
+        plot_name="Operating Point",
+        analog=[wv.AnalogTraceData("v(vout)", False, False, np.array([2.5]))],
+        analysis_mode="op",
+    )
+    win2.wf = wf_op
+    win2.entries = wv._build_default_entries(wf_op)
+    win2.canvas.set_waveform(wf_op, keep_view=False)
+    win2._apply_mode_ui()
+    assert win2.tabs.currentWidget() is win2.op_tab
+    assert win2.op_table.rowCount() == 1
+    assert not win2.ac_tb_act_cb.isVisible()
+
     # Window menu restores closed dock panels
     win.math_dock.close()
     assert win.math_dock.isHidden()
@@ -312,7 +343,7 @@ def test_sessions_markers_zoom_history() -> None:
     win.close()
     win2.close()
     app.processEvents()
-    print("OK: zoom history, markers, dividers, custom buses & .gtkw.json session round-trip")
+    print("OK: zoom history, point/line markers, labeled-first/Others, OP table, dividers, custom buses & session round-trip")
 
 
 def test_wheel_navigation_and_scrollbars() -> None:

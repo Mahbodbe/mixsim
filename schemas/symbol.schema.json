@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mixsim.local/schemas/symbol.schema.json",
+  "title": "MixSim Universal Symbol Definition (v1)",
+  "type": "object",
+  "required": ["schema_version", "id", "name", "ref_prefix", "domain", "backend", "pins", "binding"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]*$" },
+    "name": { "type": "string", "minLength": 1 },
+    "base_symbol_id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.:-]*$" },
+    "category": { "type": "string" },
+    "description": { "type": "string" },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "ref_prefix": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+    "domain": { "type": "string", "enum": ["analog", "digital", "mixed"] },
+    "backend": {
+      "type": "string",
+      "enum": ["ngspice_primitive", "ngspice_model", "ngspice_subckt", "verilator_dcosim"]
+    },
+    "origin": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
+      "additionalProperties": false
+    },
+    "bbox": {
+      "type": "object",
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "w": { "type": "number", "minimum": 0 },
+        "h": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "allow_rotate": { "type": "boolean", "default": true },
+    "allow_mirror": { "type": "boolean", "default": true },
+    "primitives": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "type": "string", "enum": ["line", "polyline", "rect", "circle", "ellipse", "arc", "polygon", "text"] },
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "x1": { "type": "number" },
+          "y1": { "type": "number" },
+          "x2": { "type": "number" },
+          "y2": { "type": "number" },
+          "w": { "type": "number" },
+          "h": { "type": "number" },
+          "r": { "type": "number" },
+          "rx": { "type": "number" },
+          "ry": { "type": "number" },
+          "start_deg": { "type": "number" },
+          "span_deg": { "type": "number" },
+          "points": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["x", "y"],
+              "properties": { "x": { "type": "number" }, "y": { "type": "number" } },
+              "additionalProperties": false
+            }
+          },
+          "stroke_width": { "type": "number", "minimum": 0, "default": 1.5 },
+          "stroke_style": { "type": "string", "enum": ["solid", "dash", "dot"], "default": "solid" },
+          "color_role": { "type": "string", "enum": ["body", "accent", "muted", "pin"], "default": "body" },
+          "fill": { "type": "string", "enum": ["none", "body", "accent"], "default": "none" },
+          "text": { "type": "string" },
+          "font_size": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    },
+    "pins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "x", "y", "orientation", "direction", "domain"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "x": { "type": "integer" },
+          "y": { "type": "integer" },
+          "orientation": { "type": "string", "enum": ["left", "right", "top", "bottom"] },
+          "direction": { "type": "string", "enum": ["input", "output", "inout", "power", "passive"] },
+          "domain": { "type": "string", "enum": ["analog", "digital"] },
+          "width": { "type": "integer", "minimum": 1, "default": 1 },
+          "msb": { "type": "integer", "default": 0 },
+          "lsb": { "type": "integer", "default": 0 },
+          "show_name": { "type": "boolean", "default": true },
+          "show_pin_number": { "type": "boolean", "default": false },
+          "bridge": { "$ref": "workspace.schema.json#/properties/default_bridge" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "params": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "type": { "type": "string", "enum": ["string", "float", "int", "bool", "enum"] },
+          "default": { "type": "string" },
+          "unit": { "type": "string" },
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "options": { "type": "array", "items": { "type": "string" } },
+          "description": { "type": "string" },
+          "show_on_schematic": { "type": "boolean", "default": true }
+        },
+        "additionalProperties": false
+      }
+    },
+    "binding": {
+      "type": "object",
+      "required": ["kind"],
+      "oneOf": [
+        {
+          "properties": {
+            "kind": { "enum": ["ngspice_primitive", "ngspice_model"] },
+            "card_template": { "type": "string" },
+            "model_name": { "type": "string" },
+            "inline_model": { "type": "string" },
+            "model_file": { "type": "string" }
+          },
+          "required": ["kind", "card_template"],
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "kind": { "const": "ngspice_subckt" },
+            "subckt_name": { "type": "string", "minLength": 1 },
+            "inline_subckt": { "type": "string" },
+            "subckt_file": { "type": "string" },
+            "pin_order": { "type": "array", "items": { "type": "string" } },
+            "default_params": { "type": "object", "additionalProperties": { "type": "string" } }
+          },
+          "required": ["kind", "subckt_name", "pin_order"],
+          "additionalProperties": false
+        },
+        {
+          "properties": {
+            "kind": { "const": "verilator_dcosim" },
+            "top_module": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+            "inline_source": { "type": "string" },
+            "source_files": { "type": "array", "items": { "type": "string" } },
+            "port_map": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["pin_id", "port_name"],
+                "properties": {
+                  "pin_id": { "type": "string" },
+                  "port_name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+                  "msb": { "type": "integer", "default": 0 },
+                  "lsb": { "type": "integer", "default": 0 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "module_params": { "type": "object", "additionalProperties": { "type": "string" } },
+            "clk_hint_hz": { "type": "number", "minimum": 0, "default": 0.0 },
+            "bridge": { "$ref": "workspace.schema.json#/properties/default_bridge" }
+          },
+          "required": ["kind", "top_module", "port_map"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

@@ -3,9 +3,17 @@
 #include "sim/engine_interface.hpp"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mixsim::sim {
+
+namespace detail {
+std::string quote_arg(const std::string& arg);
+std::pair<int, std::string> exec_capture(const std::string& cmd);
+std::string find_verilator_exe();
+std::string find_verilator_root(const std::string& verilator_exe);
+} // namespace detail
 
 struct VerilatorCompileOptions {
     std::string out_dir;            // directory for generated C++ and compiled .dll/.so

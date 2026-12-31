@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mixsim.local/schemas/tool_envelope.schema.json",
+  "title": "MixSim Tool Command Response Envelope",
+  "type": "object",
+  "required": ["ok", "command", "data", "warnings", "errors"],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "command": { "type": "string", "minLength": 1 },
+    "data": { "type": "object" },
+    "warnings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/diagnostic" }
+    },
+    "errors": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/diagnostic" }
+    }
+  },
+  "$defs": {
+    "diagnostic": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "location": {
+          "type": "object",
+          "properties": {
+            "instance_id": { "type": "string" },
+            "pin_id": { "type": "string" },
+            "net_name": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "suggestion": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -24,7 +26,7 @@ struct VerilogPort {
     int msb = 0;
     int lsb = 0;
 
-    [[nodiscard]] int bit_count() const noexcept { return msb - lsb + 1; }
+    [[nodiscard]] int bit_count() const noexcept { return std::abs(msb - lsb) + 1; }
 };
 
 struct CompiledVerilogModule {
@@ -42,6 +44,8 @@ struct CompiledVerilogModule {
 struct SimOptions {
     double max_timestep = 0.0;        // >0 enforces CKTdelta <= max_timestep via GetSyncData
     double digital_clock_hz = 0.0;    // >0 enforces tmax <= 1 / (10 * f_clk)
+    double timeout_seconds = 0.0;     // >0 aborts run via bg_halt after wall-clock deadline
+    std::atomic<bool>* cancel_flag = nullptr; // optional external cancellation flag
     bool capture_events = true;       // capture XSPICE digital event nodes
     std::string working_dir;          // passed to ngCM_Input_Path when non-empty
     std::function<void(const std::string&)> on_log;

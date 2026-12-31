@@ -7,6 +7,7 @@ and runs `mixsim-cli` asynchronously to compile, simulate, and refresh the Wavef
 from __future__ import annotations
 
 import copy
+import heapq
 import json
 import math
 import os
@@ -38,6 +39,7 @@ from PyQt6.QtGui import (
     QFont,
     QFontMetricsF,
     QIcon,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPainterPathStroker,
@@ -97,9 +99,13 @@ _GUI_DIR = Path(__file__).resolve().parent
 if str(_GUI_DIR) not in sys.path:
     sys.path.insert(0, str(_GUI_DIR))
 
+from generic_library import CATEGORY_ORDER, load_builtin_catalog  # noqa: E402
+from preferences import MixSimPreferences, PreferencesDialog, load_preferences  # noqa: E402
+from symbol_editor import draw_symbol_primitives, symbol_primitives_bounds  # noqa: E402
 from waveform_viewer import DARK_STYLESHEET  # noqa: E402
 from workspace import (  # noqa: E402
     WORKSPACE_FILE,
+    WORKSPACE_FILE_V2,
     Workspace,
     create_workspace,
     init_workspace,
@@ -171,6 +177,141 @@ def manhattan_segments(
     return [(start, elbow), (elbow, end)]
 
 
+def _segment_hits_rect(a: tuple[int, int], b: tuple[int, int], rect: QRectF) -> bool:
+    """Return True if an orthogonal segment strictly passes through a component body rect."""
+    x0, y0 = min(a[0], b[0]), min(a[1], b[1])
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    # Strict interior overlap so wires starting/ending at border pins remain valid.
+    return x1 > rect.left() and x0 < rect.right() and y1 > rect.top() and y0 < rect.bottom()
+
+
+def _path_clear(
+    segs: list[tuple[tuple[int, int], tuple[int, int]]],
+    obstacles: list[QRectF],
+) -> bool:
+    return all(not _segment_hits_rect(a, b, r) for a, b in segs for r in obstacles)
+
+
+def route_wire_avoiding_components(
+    start: tuple[int, int],
+    end: tuple[int, int],
+    obstacles: list[QRectF],
+    horizontal_first: bool = True,
+) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Route an orthogonal wire between start and end while avoiding component body rects."""
+    if start == end:
+        return []
+    direct = manhattan_segments(start, end, horizontal_first)
+    if not obstacles or _path_clear(direct, obstacles):
+        return direct
+    alt = manhattan_segments(start, end, not horizontal_first)
+    if _path_clear(alt, obstacles):
+        return alt
+
+    # Sparse Hanan-grid A* with bend penalty for clean minimal-bend detours.
+    pad = GRID
+    xs_set = {start[0], end[0]}
+    ys_set = {start[1], end[1]}
+    for r in obstacles:
+        lx = int(math.floor((r.left() - pad) / GRID)) * GRID
+        rx = int(math.ceil((r.right() + pad) / GRID)) * GRID
+        ty = int(math.floor((r.top() - pad) / GRID)) * GRID
+        by = int(math.ceil((r.bottom() + pad) / GRID)) * GRID
+        xs_set.update((lx, rx))
+        ys_set.update((ty, by))
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    xi = {v: i for i, v in enumerate(xs)}
+    yi = {v: i for i, v in enumerate(ys)}
+    sx, sy = xi[start[0]], yi[start[1]]
+    ex, ey = xi[end[0]], yi[end[1]]
+
+    # State: (ix, iy, dir) where dir is 0=H, 1=V
+    bend_cost = GRID * 3
+    pq: list[tuple[float, float, int, int, int]] = []
+    start_dir = 0 if horizontal_first else 1
+    best: dict[tuple[int, int, int], float] = {}
+    for d in (0, 1):
+        h = abs(end[0] - start[0]) + abs(end[1] - start[1])
+        init_g = 0.0 if d == start_dir else 1.0
+        best[(sx, sy, d)] = init_g
+        heapq.heappush(pq, (init_g + h, init_g, sx, sy, d))
+    prev: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+    goal_state: Optional[tuple[int, int, int]] = None
+
+    while pq:
+        _f, g, cx, cy, cd = heapq.heappop(pq)
+        st = (cx, cy, cd)
+        if g > best.get(st, float("inf")):
+            continue
+        if cx == ex and cy == ey:
+            goal_state = st
+            break
+        cur_pt = (xs[cx], ys[cy])
+        for ndx, ndy, nd in ((1, 0, 0), (-1, 0, 0), (0, 1, 1), (0, -1, 1)):
+            nx, ny = cx + ndx, cy + ndy
+            if not (0 <= nx < len(xs) and 0 <= ny < len(ys)):
+                continue
+            nxt_pt = (xs[nx], ys[ny])
+            if any(_segment_hits_rect(cur_pt, nxt_pt, r) for r in obstacles):
+                continue
+            step = abs(nxt_pt[0] - cur_pt[0]) + abs(nxt_pt[1] - cur_pt[1])
+            ng = g + step + (bend_cost if nd != cd else 0.0)
+            nst = (nx, ny, nd)
+            if ng < best.get(nst, float("inf")):
+                best[nst] = ng
+                prev[nst] = st
+                h = abs(end[0] - nxt_pt[0]) + abs(end[1] - nxt_pt[1])
+                heapq.heappush(pq, (ng + h, ng, nx, ny, nd))
+
+    if goal_state is None:
+        return direct
+
+    pts: list[tuple[int, int]] = []
+    cur: Optional[tuple[int, int, int]] = goal_state
+    while cur is not None:
+        pts.append((xs[cur[0]], ys[cur[1]]))
+        cur = prev.get(cur)
+    pts.reverse()
+
+    # Merge collinear consecutive segments.
+    segs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    for i in range(len(pts) - 1):
+        a, b = pts[i], pts[i + 1]
+        if a == b:
+            continue
+        if segs and (
+            (segs[-1][0][0] == segs[-1][1][0] == b[0])
+            or (segs[-1][0][1] == segs[-1][1][1] == b[1])
+        ):
+            segs[-1] = (segs[-1][0], b)
+        else:
+            segs.append((a, b))
+    return segs
+
+
+def compute_wire_crossings(
+    wires: list[WireDef],
+    junction_set: set[tuple[int, int]],
+) -> dict[str, list[float]]:
+    """Return map {horiz_wire_id: [cross_x, ...]} for non-connected H x V wire crossings."""
+    horiz = [w for w in wires if w.start[1] == w.end[1] and w.start[0] != w.end[0]]
+    vert = [w for w in wires if w.start[0] == w.end[0] and w.start[1] != w.end[1]]
+    result: dict[str, list[float]] = {}
+    for wh in horiz:
+        hy = wh.start[1]
+        hx0, hx1 = min(wh.start[0], wh.end[0]), max(wh.start[0], wh.end[0])
+        for wv in vert:
+            vx = wv.start[0]
+            vy0, vy1 = min(wv.start[1], wv.end[1]), max(wv.start[1], wv.end[1])
+            if hx0 < vx < hx1 and vy0 < hy < vy1 and (vx, hy) not in junction_set:
+                result.setdefault(wh.id, []).append(float(vx))
+    return result
+
+
+_SCHEMATIC_CLIPBOARD: Optional[dict] = None
+
+
 def transform_local_pt(
     lx: float, ly: float, rotation_deg: int = 0, mirrored: bool = False
 ) -> tuple[float, float]:
@@ -224,23 +365,62 @@ class SymbolDef:
     name: str
     spice_prefix: str
     pins: list[PinDef] = field(default_factory=list)
+    custom_def: Optional[dict] = None
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "name": self.name,
             "spice_prefix": self.spice_prefix,
             "pins": [p.to_dict() for p in self.pins],
         }
+        if self.custom_def is not None:
+            d["custom_def"] = {k: v for k, v in self.custom_def.items() if not str(k).startswith("_")}
+        return d
 
     @staticmethod
     def from_dict(d: dict) -> SymbolDef:
+        cdef = d.get("custom_def")
         return SymbolDef(
             id=d.get("id", ""),
             name=d.get("name", ""),
             spice_prefix=d.get("spice_prefix", ""),
             pins=[PinDef.from_dict(p) for p in d.get("pins", [])],
+            custom_def=dict(cdef) if isinstance(cdef, dict) else None,
         )
+
+
+def symbol_def_from_custom_json(raw: dict) -> SymbolDef:
+    """Convert a v1 symbol.schema.json dictionary into a schematic SymbolDef."""
+    pins: list[PinDef] = []
+    for p in raw.get("pins", []):
+        dom = str(p.get("domain", "analog"))
+        direction = str(p.get("direction", "passive"))
+        if direction == "power":
+            dom = "power"
+            direction = "passive"
+        pins.append(PinDef(
+            id=str(p.get("id", "")),
+            name=str(p.get("name", p.get("id", ""))),
+            local_pos=(int(p.get("x", 0)), int(p.get("y", 0))),
+            domain=dom,
+            direction=direction,
+            bit_width=max(1, int(p.get("width", 1))),
+        ))
+    prefix = str(raw.get("ref_prefix", "U"))
+    backend = str(raw.get("backend", "ngspice_primitive"))
+    if backend == "ngspice_subckt":
+        prefix = "X"
+    elif backend == "verilator_dcosim":
+        prefix = "VERILOG"
+    clean = {k: v for k, v in raw.items() if not str(k).startswith("_")}
+    return SymbolDef(
+        id=str(raw["id"]),
+        name=str(raw.get("name", raw["id"])),
+        spice_prefix=prefix,
+        pins=pins,
+        custom_def=clean,
+    )
 
 
 @dataclass
@@ -502,7 +682,13 @@ class SchematicDoc:
     digital_clock_hz: float = 0.0
 
     def find_symbol(self, symbol_id: str) -> Optional[SymbolDef]:
-        return next((s for s in self.symbols if s.id == symbol_id), None)
+        for s in self.symbols:
+            if s.id == symbol_id:
+                return s
+        if symbol_id.startswith("builtin:"):
+            bare = symbol_id.rsplit(":", 1)[-1]
+            return next((s for s in self.symbols if s.id == bare), None)
+        return None
 
     def effective_pins(self, comp: ComponentDef) -> list[PinDef]:
         if comp.pins:
@@ -511,7 +697,11 @@ class SchematicDoc:
         return sym.pins if sym else []
 
     def next_comp_id(self, symbol_id: str) -> str:
-        prefix = "U" if symbol_id == "VERILOG" else ("G" if symbol_id == "GND" else symbol_id)
+        sym = self.find_symbol(symbol_id)
+        if sym and sym.custom_def and sym.custom_def.get("ref_prefix"):
+            prefix = str(sym.custom_def["ref_prefix"])
+        else:
+            prefix = "U" if symbol_id == "VERILOG" else ("G" if symbol_id == "GND" else symbol_id)
         used = {c.id for c in self.components}
         n = 1
         while f"{prefix}{n}" in used:
@@ -603,14 +793,16 @@ def _junction_points_from(
     pin_points: list[tuple[int, int]],
 ) -> list[tuple[int, int]]:
     counts: dict[tuple[int, int], int] = {}
+    pin_counts: dict[tuple[int, int], int] = {}
     for a, b in segments:
         counts[a] = counts.get(a, 0) + 1
         counts[b] = counts.get(b, 0) + 1
     for pt in pin_points:
         counts[pt] = counts.get(pt, 0) + 1
+        pin_counts[pt] = pin_counts.get(pt, 0) + 1
     pts = list(counts.keys())
     t_junctions = {pt for a, b in segments for pt in pts if point_strictly_inside(pt, a, b)}
-    return sorted(p for p, cnt in counts.items() if cnt >= 3 or p in t_junctions)
+    return sorted(p for p, cnt in counts.items() if cnt >= 3 or p in t_junctions or pin_counts.get(p, 0) >= 2)
 
 
 def find_junction_points(doc: SchematicDoc) -> list[tuple[int, int]]:
@@ -672,19 +864,47 @@ def canonical_wire_labels(wires: list[WireDef]) -> dict[str, str]:
     return result
 
 
+def split_wires_at_point(wires: list[WireDef], pt: tuple[int, int]) -> list[WireDef]:
+    """Split any horizontal/vertical wire strictly containing pt into two segments ending at pt."""
+    used = {w.id for w in wires}
+    idx = 1
+    out: list[WireDef] = []
+    for w in wires:
+        if point_strictly_inside(pt, w.start, w.end):
+            while f"w{idx}" in used:
+                idx += 1
+            new_id = f"w{idx}"
+            used.add(new_id)
+            d1 = abs(pt[0] - w.start[0]) + abs(pt[1] - w.start[1])
+            d2 = abs(w.end[0] - pt[0]) + abs(w.end[1] - pt[1])
+            if d1 >= d2:
+                out.append(WireDef(w.id, w.start, pt, label=w.label, label_offset=w.label_offset))
+                out.append(WireDef(new_id, pt, w.end))
+            else:
+                out.append(WireDef(w.id, w.start, pt))
+                out.append(WireDef(new_id, pt, w.end, label=w.label, label_offset=w.label_offset))
+        else:
+            out.append(copy.deepcopy(w))
+    return out
+
+
 def normalize_wires(
     wires: list[WireDef],
     pin_points: set[tuple[int, int]],
 ) -> list[WireDef]:
     """Deduplicate, merge overlapping/collinear segments, and keep at most one label per net.
 
-    Collinear straight segments touching at a plain pass-through vertex (no pin, no
-    perpendicular branch) are merged into a single WireDef so straight runs never split.
+    Collinear straight segments touching at a plain pass-through vertex are merged into
+    a single WireDef. Explicit 3+/4-way perpendicular junction vertices (shared by both
+    horizontal and vertical wire endpoints) are preserved so junctions never collapse.
     """
     other: list[WireDef] = []
     horiz: dict[int, list[WireDef]] = {}
     vert: dict[int, list[WireDef]] = {}
     zero_labeled: list[WireDef] = []
+    ep_counts: dict[tuple[int, int], int] = {}
+    h_eps: set[tuple[int, int]] = set()
+    v_eps: set[tuple[int, int]] = set()
 
     for w in wires:
         if w.start == w.end:
@@ -693,14 +913,30 @@ def normalize_wires(
             continue
         if w.start[1] == w.end[1]:
             horiz.setdefault(w.start[1], []).append(copy.deepcopy(w))
+            h_eps.add(w.start)
+            h_eps.add(w.end)
         elif w.start[0] == w.end[0]:
             vert.setdefault(w.start[0], []).append(copy.deepcopy(w))
+            v_eps.add(w.start)
+            v_eps.add(w.end)
         else:
             other.append(copy.deepcopy(w))
+        ep_counts[w.start] = ep_counts.get(w.start, 0) + 1
+        ep_counts[w.end] = ep_counts.get(w.end, 0) + 1
 
-    # Merge touching or overlapping collinear intervals into single continuous segments.
-    # Straight rails stay one piece even where a T-junction or ground pin touches mid-span
-    # (connectivity extraction and junction detection handle point_strictly_inside).
+    split_pts = {pt for pt, cnt in ep_counts.items() if cnt >= 3 and pt in h_eps and pt in v_eps}
+    # Also preserve vertices where a perpendicular wire endpoint lands strictly inside another
+    # wire (so drawing R1 down to a horizontal wire and then R2 up to the same point forms a
+    # true 4-way junction instead of merging R1+R2 into an unconnected crossing).
+    h_segs_all = [w for w in wires if w.start != w.end and w.start[1] == w.end[1]]
+    v_segs_all = [w for w in wires if w.start != w.end and w.start[0] == w.end[0]]
+    for pt in v_eps:
+        if any(point_strictly_inside(pt, hw.start, hw.end) for hw in h_segs_all):
+            split_pts.add(pt)
+    for pt in h_eps:
+        if any(point_strictly_inside(pt, vw.start, vw.end) for vw in v_segs_all):
+            split_pts.add(pt)
+
     def _merge_axis(
         groups: dict[int, list[WireDef]],
         is_horiz: bool,
@@ -716,30 +952,43 @@ def normalize_wires(
 
             runs: list[tuple[int, int, list[WireDef]]] = []
             for lo, hi, w in intervals:
-                if runs and lo <= runs[-1][1]:
-                    rlo, rhi, members = runs[-1]
-                    members.append(w)
-                    runs[-1] = (rlo, max(rhi, hi), members)
-                else:
-                    runs.append((lo, hi, [w]))
+                if runs:
+                    join_pt = (lo, coord) if is_horiz else (coord, lo)
+                    if lo < runs[-1][1] or (lo == runs[-1][1] and join_pt not in split_pts):
+                        rlo, rhi, members = runs[-1]
+                        members.append(w)
+                        runs[-1] = (rlo, max(rhi, hi), members)
+                        continue
+                runs.append((lo, hi, [w]))
 
+            # If an explicit junction vertex falls strictly inside a merged run, split there.
+            axis_splits = sorted(
+                (p[0] if is_horiz else p[1])
+                for p in split_pts
+                if (p[1] if is_horiz else p[0]) == coord
+            )
             for rlo, rhi, members in runs:
-                s_pt = (rlo, coord) if is_horiz else (coord, rlo)
-                e_pt = (rhi, coord) if is_horiz else (coord, rhi)
+                cuts = [rlo] + [c for c in axis_splits if rlo < c < rhi] + [rhi]
                 best_m = max(
                     members,
                     key=lambda m: abs(m.end[0] - m.start[0]) + abs(m.end[1] - m.start[1]),
                 )
                 lbl_src = next((m for m in members if m.label), None)
-                out.append(
-                    WireDef(
-                        best_m.id,
-                        s_pt,
-                        e_pt,
-                        label=lbl_src.label if lbl_src is not None else "",
-                        label_offset=lbl_src.label_offset if lbl_src is not None else None,
+                longest_i = max(range(len(cuts) - 1), key=lambda i: cuts[i + 1] - cuts[i])
+                for i in range(len(cuts) - 1):
+                    c0, c1 = cuts[i], cuts[i + 1]
+                    s_pt = (c0, coord) if is_horiz else (coord, c0)
+                    e_pt = (c1, coord) if is_horiz else (coord, c1)
+                    wid = best_m.id if i == 0 else f"{best_m.id}_s{i}"
+                    out.append(
+                        WireDef(
+                            wid,
+                            s_pt,
+                            e_pt,
+                            label=(lbl_src.label if (lbl_src is not None and i == longest_i) else ""),
+                            label_offset=(lbl_src.label_offset if (lbl_src is not None and i == longest_i) else None),
+                        )
                     )
-                )
         return out
 
     merged = _merge_axis(horiz, True) + _merge_axis(vert, False) + other + zero_labeled
@@ -1154,11 +1403,15 @@ def compute_connected_wire_updates(
             if need_stub:
                 _add_stub(pt, anchor, horizontal_first=False)
 
-    # Moving pins sitting strictly inside a wire (T-junction) get an orthogonal stub back to the wire.
+    # Moving pins sitting strictly inside a wire (T-junction) OR overlapping a fixed pin
+    # get an orthogonal stub back so dragging behaves identically to wired components.
     for old_pt, delta in moving_pin_pts.items():
         if old_pt in attached_pin_pts:
             continue
         new_pt = (old_pt[0] + delta[0], old_pt[1] + delta[1])
+        if old_pt in fixed_pin_pts and new_pt != old_pt:
+            _add_stub(old_pt, new_pt, horizontal_first=True)
+            continue
         for w in doc.wires:
             if not point_strictly_inside(old_pt, w.start, w.end):
                 continue
@@ -1459,6 +1712,35 @@ class EditDocSettingsCommand(QUndoCommand):
 # Shared symbol drawing (used for both placed items and live place preview)
 # ---------------------------------------------------------------------------
 
+class PasteItemsCommand(QUndoCommand):
+    def __init__(
+        self,
+        doc: SchematicDoc,
+        comps: list[ComponentDef],
+        wires: list[WireDef],
+        on_change,
+    ) -> None:
+        super().__init__(f"Paste {len(comps) + len(wires)} item(s)")
+        self.doc = doc
+        self.comps = [copy.deepcopy(c) for c in comps]
+        self.wires = [copy.deepcopy(w) for w in wires]
+        self.on_change = on_change
+        self.comp_ids = {c.id for c in self.comps}
+        self.wire_ids = {w.id for w in self.wires}
+
+    def redo(self) -> None:
+        for c in self.comps:
+            self.doc.components.append(copy.deepcopy(c))
+        for w in self.wires:
+            self.doc.wires.append(copy.deepcopy(w))
+        self.on_change(select_comps=self.comp_ids, select_wires=self.wire_ids)
+
+    def undo(self) -> None:
+        self.doc.components = [c for c in self.doc.components if c.id not in self.comp_ids]
+        self.doc.wires = [w for w in self.doc.wires if w.id not in self.wire_ids]
+        self.on_change()
+
+
 def _draw_symbol(
     p: QPainter,
     sid: str,
@@ -1467,7 +1749,48 @@ def _draw_symbol(
     color: QColor,
     fill_verilog: bool = True,
     draw_pins: bool = True,
+    sym_def: Optional[SymbolDef] = None,
+    tokens: Optional[dict[str, str]] = None,
+    show_pin_numbers: bool = False,
 ) -> None:
+    if sym_def is not None and sym_def.custom_def and sym_def.custom_def.get("primitives"):
+        draw_symbol_primitives(
+            p,
+            sym_def.custom_def["primitives"],
+            pt_fn,
+            base_color=color if color != SYM_COLOR else None,
+            tokens=tokens,
+        )
+        raw_pins = sym_def.custom_def.get("pins", [])
+        binding = sym_def.custom_def.get("binding", {})
+        pin_order = binding.get("pin_order") if isinstance(binding, dict) else None
+        if draw_pins:
+            for idx, pin in enumerate(pins):
+                pos = pt_fn(pin.local_pos[0], pin.local_pos[1])
+                p.setPen(QPen(BG_CANVAS, 0.8))
+                p.setBrush(QBrush(PIN_COLORS.get(pin.domain, PIN_COLORS["analog"])))
+                p.drawEllipse(pos, 2.5, 2.5)
+                if show_pin_numbers and len(pins) > 1:
+                    rp = raw_pins[idx] if idx < len(raw_pins) else {}
+                    if rp.get("show_pin_number", False) or sym_def.id.startswith("builtin:"):
+                        if isinstance(pin_order, list) and pin.id in pin_order:
+                            num_txt = str(pin_order.index(pin.id) + 1)
+                        else:
+                            num_txt = str(idx + 1)
+                        orient = str(rp.get("orientation", "left"))
+                        p.setFont(QFont("Consolas", 6))
+                        p.setPen(QColor("#8ea0b8"))
+                        if orient == "left":
+                            nr = QRectF(pos.x() + 3, pos.y() - 9, 10, 9)
+                        elif orient == "right":
+                            nr = QRectF(pos.x() - 12, pos.y() - 9, 10, 9)
+                        elif orient == "top":
+                            nr = QRectF(pos.x() + 3, pos.y() + 1, 10, 9)
+                        else:
+                            nr = QRectF(pos.x() + 3, pos.y() - 10, 10, 9)
+                        p.drawText(nr, Qt.AlignmentFlag.AlignCenter, num_txt)
+        return
+
     pen = QPen(color, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1567,7 +1890,7 @@ def _draw_symbol(
             pos = pt_fn(pin.local_pos[0], pin.local_pos[1])
             p.setPen(QPen(BG_CANVAS, 0.8))
             p.setBrush(QBrush(PIN_COLORS.get(pin.domain, PIN_COLORS["analog"])))
-            p.drawEllipse(pos, 3.0, 3.0)
+            p.drawEllipse(pos, 2.5, 2.5)
 
 
 def _measure_text_rect(text: str, font: QFont, pad_x: float = 4.0, pad_y: float = 2.0) -> tuple[float, float]:
@@ -1586,23 +1909,29 @@ def _render_symbol_icon(sym: SymbolDef, size: int = 44) -> QIcon:
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     sid = sym.id
-    pts = [(0.0, 0.0)] + [(float(pin.local_pos[0]), float(pin.local_pos[1])) for pin in sym.pins]
-    if sid in ("V", "I"):
-        pts.extend([(-12.0, 8.0), (12.0, 32.0)])
-    elif sid == "C":
-        pts.extend([(-10.0, 17.0), (10.0, 23.0)])
-    elif sid == "CLK":
-        pts.extend([(-28.0, -10.0), (0.0, 10.0)])
-    elif sid == "GND":
-        pts.extend([(-10.0, 0.0), (10.0, 20.0)])
-    elif sid == "VERILOG":
-        pts.extend([(0.0, 0.0), (60.0, 40.0)])
-    elif sid == "E":
-        pts.extend([(0.0, 2.0), (50.0, 40.0)])
-    elif sid in ("R", "L", "D"):
-        pts.extend([(0.0, -10.0), (40.0, 10.0)])
+    if sym.custom_def and sym.custom_def.get("primitives"):
+        bmin_x, bmin_y, bmax_x, bmax_y = symbol_primitives_bounds(
+            sym.custom_def["primitives"], sym.custom_def.get("pins", [])
+        )
+        pts = [(bmin_x, bmin_y), (bmax_x, bmax_y)]
     else:
-        pts.extend([(0.0, 0.0), (40.0, 40.0)])
+        pts = [(0.0, 0.0)] + [(float(pin.local_pos[0]), float(pin.local_pos[1])) for pin in sym.pins]
+        if sid in ("V", "I"):
+            pts.extend([(-12.0, 8.0), (12.0, 32.0)])
+        elif sid == "C":
+            pts.extend([(-10.0, 17.0), (10.0, 23.0)])
+        elif sid == "CLK":
+            pts.extend([(-28.0, -10.0), (0.0, 10.0)])
+        elif sid == "GND":
+            pts.extend([(-10.0, 0.0), (10.0, 20.0)])
+        elif sid == "VERILOG":
+            pts.extend([(0.0, 0.0), (60.0, 40.0)])
+        elif sid == "E":
+            pts.extend([(0.0, 2.0), (50.0, 40.0)])
+        elif sid in ("R", "L", "D"):
+            pts.extend([(0.0, -10.0), (40.0, 10.0)])
+        else:
+            pts.extend([(0.0, 0.0), (40.0, 40.0)])
 
     xs = [q[0] for q in pts]
     ys = [q[1] for q in pts]
@@ -1616,9 +1945,15 @@ def _render_symbol_icon(sym: SymbolDef, size: int = 44) -> QIcon:
         return QPointF(size * 0.5 + (x - cx) * scale, size * 0.5 + (y - cy) * scale)
 
     p.translate(0, 0)
-    _draw_symbol(p, sid, sym.pins, pt_fn, SYM_COLOR, fill_verilog=True, draw_pins=False)
+    _draw_symbol(p, sid, sym.pins, pt_fn, SYM_COLOR, fill_verilog=True, draw_pins=False, sym_def=sym)
     p.end()
     return QIcon(pm)
+
+
+_SPICE_WAVEFORM_RE = re.compile(
+    r"(?:^|\s)(?:pulse|sin|pwl|exp|sffm|am)\s*(?:\(|\s+[-+.\d]|\s*$)",
+    re.IGNORECASE,
+)
 
 
 class ComponentItem(QGraphicsItem):
@@ -1629,6 +1964,7 @@ class ComponentItem(QGraphicsItem):
         self.doc = doc
         self.comp = comp
         self.highlighted = highlighted
+        self._sym_def = doc.find_symbol(comp.symbol_id)
         self._pins = doc.effective_pins(comp)
         self._label_text = self._make_label()
         self._label_hovered = False
@@ -1642,10 +1978,29 @@ class ComponentItem(QGraphicsItem):
         self.setAcceptHoverEvents(True)
         self.setZValue(2)
 
+    def _tokens(self) -> dict[str, str]:
+        raw_val = self.comp.value or self.comp.params.get("value", "")
+        val = "" if _SPICE_WAVEFORM_RE.search(raw_val) else raw_val
+        return {
+            "REF": self.comp.id,
+            "VALUE": val,
+            "MODEL": self.comp.model_name or (
+                str(self._sym_def.custom_def.get("binding", {}).get("subckt_name", ""))
+                if (self._sym_def and self._sym_def.custom_def) else ""
+            ),
+        }
+
     def _make_label(self) -> str:
         if self.comp.symbol_id == "GND":
             return ""
+        if self._sym_def and self._sym_def.custom_def:
+            prims = self._sym_def.custom_def.get("primitives", [])
+            if any(pr.get("type") == "text" and "{REF}" in str(pr.get("text", "")) for pr in prims):
+                return ""
+            return f"{self.comp.id}\n{self._sym_def.name}" if self._sym_def.name else self.comp.id
         if self.comp.value:
+            if _SPICE_WAVEFORM_RE.search(self.comp.value):
+                return self.comp.id
             val = self.comp.value if len(self.comp.value) <= 18 else self.comp.value[:16] + "…"
             return f"{self.comp.id}\n{val}"
         if self.comp.model_name:
@@ -1659,9 +2014,15 @@ class ComponentItem(QGraphicsItem):
         return QPointF(rx, ry)
 
     def _compute_geometry(self) -> tuple[QRectF, QRectF, QRectF, QRectF]:
-        pts = [self._pt(0, 0)] + [self._pt(p.local_pos[0], p.local_pos[1]) for p in self._pins]
+        pts = [self._pt(p.local_pos[0], p.local_pos[1]) for p in self._pins] or [self._pt(0, 0)]
         sid = self.comp.symbol_id
-        if sid in ("V", "I"):
+        if self._sym_def and self._sym_def.custom_def and self._sym_def.custom_def.get("primitives"):
+            bmin_x, bmin_y, bmax_x, bmax_y = symbol_primitives_bounds(
+                self._sym_def.custom_def["primitives"],
+                self._sym_def.custom_def.get("pins", []),
+            )
+            pts.extend([self._pt(bmin_x, bmin_y), self._pt(bmax_x, bmax_y)])
+        elif sid in ("V", "I"):
             pts.extend([self._pt(-12, 8), self._pt(12, 32)])
         elif sid == "C":
             pts.extend([self._pt(-10, 17), self._pt(10, 23)])
@@ -1674,6 +2035,12 @@ class ComponentItem(QGraphicsItem):
             pts.extend([self._pt(0, 0), self._pt(60, y_max)])
         elif sid == "E":
             pts.extend([self._pt(0, 2), self._pt(50, 40)])
+        elif sid in ("R", "L", "D"):
+            pts.extend([self._pt(0, -10), self._pt(0, 10)])
+        elif sid == "S":
+            pts.extend([self._pt(0, 2), self._pt(40, 30)])
+        elif sid in ("Q", "M"):
+            pass
         else:
             pts.extend([self._pt(0, -10), self._pt(0, 10)])
 
@@ -1716,6 +2083,11 @@ class ComponentItem(QGraphicsItem):
             self._label_hovered = hovered
             self.update()
 
+    def set_crossings(self, xs: list[float]) -> None:
+        if self._crossings != xs:
+            self._crossings = list(xs)
+            self.update()
+
     def boundingRect(self) -> QRectF:  # noqa: N802
         return self._bounds
 
@@ -1749,9 +2121,20 @@ class ComponentItem(QGraphicsItem):
             p.setBrush(QBrush(QColor(86, 207, 225, 18)))
             p.drawRoundedRect(self._body_rect.adjusted(2, 2, -2, -2), 4, 4)
 
-        _draw_symbol(p, self.comp.symbol_id, self._pins, self._pt, color)
+        show_labels = sc.show_labels if isinstance(sc, SchematicScene) else True
+        show_pin_nums = (sc.show_pin_numbers and show_labels) if isinstance(sc, SchematicScene) else False
+        _draw_symbol(
+            p,
+            self.comp.symbol_id,
+            self._pins,
+            self._pt,
+            color,
+            sym_def=self._sym_def,
+            tokens=self._tokens(),
+            show_pin_numbers=show_pin_nums,
+        )
 
-        if self._label_text:
+        if self._label_text and show_labels:
             if self._label_hovered:
                 p.setPen(QPen(QColor(255, 209, 102, 170), 1.0, Qt.PenStyle.DashLine))
                 p.setBrush(QBrush(QColor(255, 209, 102, 22)))
@@ -1775,6 +2158,7 @@ class WireItem(QGraphicsLineItem):
         self.wire = wire
         self._display_label = wire.label if display_label is None else display_label
         self._label_hovered = False
+        self._crossings: list[float] = []
         self._default_label_rect = self._compute_default_label_rect()
         off = wire.label_offset
         self._label_rect = (
@@ -1844,6 +2228,11 @@ class WireItem(QGraphicsLineItem):
             self._label_hovered = hovered
             self.update()
 
+    def set_crossings(self, xs: list[float]) -> None:
+        if self._crossings != xs:
+            self._crossings = list(xs)
+            self.update()
+
     def itemChange(self, change, value):  # noqa: N802
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange and isinstance(value, QPointF):
             sx, sy = snap_pt(value.x(), value.y())
@@ -1874,16 +2263,33 @@ class WireItem(QGraphicsLineItem):
             and sc.mode == "select"
         )
         selected = self.isSelected()
+        base_w = sc.prefs.wire_width if isinstance(sc, SchematicScene) else 1.2
+        show_labels = sc.show_labels if isinstance(sc, SchematicScene) else True
+        cross_fade = sc.prefs.cross_fade_wires if isinstance(sc, SchematicScene) else True
         col = WIRE_SELECTED if selected else (QColor("#9be7f5") if (hovered and not self._label_hovered) else WIRE_COLOR)
-        width = 2.4 if (selected or (hovered and not self._label_hovered)) else 1.8
+        width = (base_w + 0.6) if (selected or (hovered and not self._label_hovered)) else base_w
         p.setPen(QPen(col, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(self.line())
+        # Fade the crossing segment where a horizontal wire passes over/under a vertical wire.
+        if cross_fade and self._crossings and abs(self.line().dy()) < 0.01:
+            hy = self.line().y1()
+            half = 8.0
+            for cx in self._crossings:
+                grad = QLinearGradient(cx - half, hy, cx + half, hy)
+                c_clear = QColor(BG_CANVAS.red(), BG_CANVAS.green(), BG_CANVAS.blue(), 0)
+                c_fade = QColor(BG_CANVAS.red(), BG_CANVAS.green(), BG_CANVAS.blue(), 225)
+                grad.setColorAt(0.0, c_clear)
+                grad.setColorAt(0.35, c_fade)
+                grad.setColorAt(0.65, c_fade)
+                grad.setColorAt(1.0, c_clear)
+                p.setPen(QPen(QBrush(grad), width + 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+                p.drawLine(QPointF(cx - half, hy), QPointF(cx + half, hy))
         if selected:
             p.setBrush(QBrush(WIRE_SELECTED))
             p.setPen(QPen(BG_CANVAS, 0.8))
             for pt in (self.line().p1(), self.line().p2()):
-                p.drawRect(QRectF(pt.x() - 2.5, pt.y() - 2.5, 5.0, 5.0))
-        if self._display_label:
+                p.drawRect(QRectF(pt.x() - 2.0, pt.y() - 2.0, 4.0, 4.0))
+        if self._display_label and show_labels:
             border_pen = (
                 QPen(QColor(255, 209, 102, 190), 1.0, Qt.PenStyle.DashLine)
                 if self._label_hovered
@@ -1900,12 +2306,20 @@ class WireItem(QGraphicsLineItem):
 class _GhostSymbolItem(QGraphicsItem):
     """Live rotated/mirrored symbol preview shown under cursor in Place mode."""
 
-    def __init__(self, symbol_id: str, pins: list[PinDef], rotation: int, mirrored: bool) -> None:
+    def __init__(
+        self,
+        symbol_id: str,
+        pins: list[PinDef],
+        rotation: int,
+        mirrored: bool,
+        sym_def: Optional[SymbolDef] = None,
+    ) -> None:
         super().__init__()
         self.symbol_id = symbol_id
         self.pins = pins
         self.rotation_deg = rotation
         self.mirrored = mirrored
+        self.sym_def = sym_def
         self.setZValue(20)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
@@ -1914,11 +2328,11 @@ class _GhostSymbolItem(QGraphicsItem):
         return QPointF(rx, ry)
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return QRectF(-80, -80, 160, 160)
+        return QRectF(-120, -120, 240, 240)
 
     def paint(self, p: QPainter, _opt, _widget=None) -> None:  # noqa: N802
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        _draw_symbol(p, self.symbol_id, self.pins, self._pt, SYM_GHOST, fill_verilog=False, draw_pins=True)
+        _draw_symbol(p, self.symbol_id, self.pins, self._pt, SYM_GHOST, fill_verilog=False, draw_pins=True, sym_def=self.sym_def)
 
 
 # ---------------------------------------------------------------------------
@@ -1935,6 +2349,11 @@ class SchematicScene(QGraphicsScene):
         super().__init__(parent)
         self.doc = doc
         self.undo_stack = undo_stack
+        self.prefs: MixSimPreferences = load_preferences()
+        self.show_labels: bool = self.prefs.show_labels
+        self.show_pin_numbers: bool = self.prefs.show_pin_numbers
+        self.show_grid: bool = self.prefs.show_grid
+        self._paste_count = 0
         self.setSceneRect(-50000, -50000, 100000, 100000)
         self.mode = "select"  # "select" | "wire" | "place"
         self.place_symbol_id: Optional[str] = None
@@ -1948,11 +2367,12 @@ class SchematicScene(QGraphicsScene):
         self._wire_items: dict[str, WireItem] = {}
         self._junctions: list[tuple[int, int]] = []
         self._preview_path = QGraphicsPathItem()
-        self._preview_path.setPen(QPen(WIRE_PREVIEW, 1.8, Qt.PenStyle.DashLine))
+        self._preview_path.setPen(QPen(WIRE_PREVIEW, max(1.0, self.prefs.wire_width + 0.3), Qt.PenStyle.DashLine))
         self._preview_path.setZValue(10)
         self._ghost_item: Optional[_GhostSymbolItem] = None
         self._last_cursor_pt: tuple[int, int] = (0, 0)
         self._snap_target: Optional[tuple[tuple[int, int], str]] = None
+        self._drag_snap_targets: list[tuple[tuple[int, int], str]] = []
         self._drag_starts: dict[str, tuple[int, int]] = {}
         self._wire_drag_starts: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
         self._drag_press_pos: Optional[tuple[float, float]] = None
@@ -1963,9 +2383,44 @@ class SchematicScene(QGraphicsScene):
         self._label_drag_last_offset: Optional[tuple[int, int]] = None
         self._hovered_label_item: Optional[QGraphicsItem] = None
         self._stub_preview = QGraphicsPathItem()
-        self._stub_preview.setPen(QPen(WIRE_COLOR, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        self._stub_preview.setPen(QPen(WIRE_COLOR, self.prefs.wire_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         self._stub_preview.setZValue(1)
         self.rebuild()
+
+    def apply_preferences(self, prefs: MixSimPreferences) -> None:
+        self.prefs = prefs
+        self.show_labels = prefs.show_labels
+        self.show_pin_numbers = prefs.show_pin_numbers
+        self.show_grid = prefs.show_grid
+        self._preview_path.setPen(QPen(WIRE_PREVIEW, max(1.0, prefs.wire_width + 0.3), Qt.PenStyle.DashLine))
+        self._stub_preview.setPen(QPen(WIRE_COLOR, prefs.wire_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.BackgroundLayer | QGraphicsScene.SceneLayer.ForegroundLayer)
+        self.update()
+
+    def set_show_labels(self, visible: bool) -> None:
+        self.show_labels = bool(visible)
+        if not visible:
+            self._clear_hovered_label()
+        self.update()
+
+    def _component_obstacles(self, exclude_pts: Optional[set[tuple[int, int]]] = None) -> list[QRectF]:
+        """Return slightly inset component body rects (in scene coords) for wire routing."""
+        obs: list[QRectF] = []
+        for it in self._comp_items.values():
+            r = it.mapRectToScene(it._body_rect).adjusted(6, 6, -6, -6)
+            if r.width() <= 2 or r.height() <= 2:
+                continue
+            if exclude_pts and any(r.contains(QPointF(px, py)) for px, py in exclude_pts):
+                continue
+            obs.append(r)
+        return obs
+
+    def _wire_route_segments(self, start: tuple[int, int], end: tuple[int, int]) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+        if self.prefs.avoid_components_on_route:
+            return route_wire_avoiding_components(
+                start, end, self._component_obstacles({start, end}), self.wire_horizontal_first
+            )
+        return manhattan_segments(start, end, self.wire_horizontal_first)
 
     def set_error_components(self, comp_ids: set[str]) -> None:
         self.error_comp_ids = set(comp_ids)
@@ -2002,6 +2457,8 @@ class SchematicScene(QGraphicsScene):
             self._hovered_label_item = None
 
     def _hit_label_item(self, scene_pos: QPointF) -> Optional[tuple[str, str, QGraphicsItem]]:
+        if not self.show_labels:
+            return None
         # Check wires first (net labels draw on top of short wires), then components.
         for it in self._wire_items.values():
             if it._display_label and it.label_hit_rect().contains(it.mapFromScene(scene_pos)):
@@ -2020,6 +2477,7 @@ class SchematicScene(QGraphicsScene):
         self._saved_junctions = None
         self._label_drag = None
         self._label_drag_last_offset = None
+        self._drag_snap_targets.clear()
 
     def cancel_active_drag(self) -> None:
         if self._label_drag is not None:
@@ -2092,7 +2550,7 @@ class SchematicScene(QGraphicsScene):
             if self._ghost_item is not None and self._ghost_item.scene() is self:
                 self.removeItem(self._ghost_item)
             self._ghost_item = _GhostSymbolItem(
-                self.place_symbol_id, pins, self.place_rotation, self.place_mirrored
+                self.place_symbol_id, pins, self.place_rotation, self.place_mirrored, sym_def=sym
             )
             self.addItem(self._ghost_item)
         else:
@@ -2113,16 +2571,15 @@ class SchematicScene(QGraphicsScene):
             if dx != dy:
                 self.wire_horizontal_first = dx >= dy
         path = QPainterPath()
-        for a, b in manhattan_segments(self.wire_start, cur_pt, self.wire_horizontal_first):
+        for a, b in self._wire_route_segments(self.wire_start, cur_pt):
             path.moveTo(a[0], a[1])
             path.lineTo(b[0], b[1])
         self._show_wire_preview(path)
 
     def _layout_labels(self) -> None:
         """Auto-place component and wire net labels without overlapping symbols or each other."""
-        pad = 2.0
         obstacles: list[QRectF] = [
-            it.mapRectToScene(it._body_rect).adjusted(-pad, -pad, pad, pad)
+            it.mapRectToScene(it._body_rect)
             for it in self._comp_items.values()
         ]
         placed: list[QRectF] = []
@@ -2139,7 +2596,7 @@ class SchematicScene(QGraphicsScene):
             best_r = candidates[0]
             best_cost = float("inf")
             for idx, cand in enumerate(candidates):
-                cp = cand.adjusted(-1.5, -1.5, 1.5, 1.5)
+                cp = cand.adjusted(-1.0, -1.0, 1.0, 1.0)
                 obs_ov = _overlap_area(cp, obstacles)
                 lbl_ov = _overlap_area(cp, placed)
                 if obs_ov == 0.0 and lbl_ov == 0.0:
@@ -2203,6 +2660,8 @@ class SchematicScene(QGraphicsScene):
                     QRectF(mid.x() - w / 2 + dx_off, mid.y() + 4, w, h),
                     QRectF(mid.x() - w / 2, mid.y() - h - 32, w, h),
                     QRectF(mid.x() - w / 2, mid.y() + 32, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() - h - 50, w, h),
+                    QRectF(mid.x() - w / 2, mid.y() + 50, w, h),
                 ]
             else:
                 candidates = [
@@ -2257,6 +2716,9 @@ class SchematicScene(QGraphicsScene):
 
         self._layout_labels()
         self._junctions = find_junction_points(self.doc)
+        crossings = compute_wire_crossings(self.doc.wires, set(self._junctions))
+        for wid, it in self._wire_items.items():
+            it.set_crossings(crossings.get(wid, []))
         if self.mode == "place" and self.place_symbol_id:
             self._update_place_preview(self._last_cursor_pt)
         elif self.mode == "wire" and self.wire_start is not None:
@@ -2268,6 +2730,8 @@ class SchematicScene(QGraphicsScene):
 
     def drawBackground(self, p: QPainter, rect: QRectF) -> None:  # noqa: N802
         p.fillRect(rect, BG_CANVAS)
+        if not self.show_grid:
+            return
         scale = p.worldTransform().m11()
         major = GRID * 5
         if scale >= 0.65:
@@ -2295,20 +2759,26 @@ class SchematicScene(QGraphicsScene):
             y += step
 
     def drawForeground(self, p: QPainter, _rect: QRectF) -> None:  # noqa: N802
-        if not self._junctions and self._snap_target is None:
+        if not self._junctions and self._snap_target is None and not self._drag_snap_targets:
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if self._junctions:
+            r = self.prefs.junction_radius
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(JUNCTION_COLOR))
             for pt in self._junctions:
-                p.drawEllipse(QPointF(pt[0], pt[1]), 3.5, 3.5)
+                p.drawEllipse(QPointF(pt[0], pt[1]), r, r)
+        for pt, kind in self._drag_snap_targets:
+            col = QColor("#70e000") if kind == "pin" else WIRE_PREVIEW
+            p.setPen(QPen(col, 1.5))
+            p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 42)))
+            p.drawEllipse(QPointF(pt[0], pt[1]), 5.5, 5.5)
         if self._snap_target is not None:
             pt, kind = self._snap_target
             col = QColor("#70e000") if kind == "pin" else WIRE_PREVIEW
-            p.setPen(QPen(col, 1.8))
+            p.setPen(QPen(col, 1.6))
             p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 45)))
-            p.drawEllipse(QPointF(pt[0], pt[1]), 6.5, 6.5)
+            p.drawEllipse(QPointF(pt[0], pt[1]), 6.0, 6.0)
 
     def _pin_hit_tolerance(self) -> float:
         if self.views():
@@ -2331,6 +2801,112 @@ class SchematicScene(QGraphicsScene):
     def _hit_wire_point(self, pt: tuple[int, int]) -> bool:
         return any(point_on_segment(pt, w.start, w.end) for w in self.doc.wires)
 
+    def _bare_crossing_at(self, pt: tuple[int, int]) -> Optional[tuple[int, int]]:
+        """Return crossing grid point if a non-connected H x V wire crossing is at/near pt."""
+        if pt in set(self._junctions):
+            return None
+        has_h = any(
+            w.start[1] == w.end[1] and point_strictly_inside(pt, w.start, w.end)
+            for w in self.doc.wires
+        )
+        has_v = any(
+            w.start[0] == w.end[0] and point_strictly_inside(pt, w.start, w.end)
+            for w in self.doc.wires
+        )
+        return pt if (has_h and has_v) else None
+
+    def _nearest_bare_crossing(self, scene_pos: QPointF, tol: Optional[float] = None) -> Optional[tuple[int, int]]:
+        """Return the closest bare H x V crossing within tolerance of scene_pos."""
+        max_d = self._pin_hit_tolerance() if tol is None else tol
+        jset = set(self._junctions)
+        best_pt: Optional[tuple[int, int]] = None
+        best_d = max_d
+        horiz = [w for w in self.doc.wires if w.start[1] == w.end[1] and w.start[0] != w.end[0]]
+        vert = [w for w in self.doc.wires if w.start[0] == w.end[0] and w.start[1] != w.end[1]]
+        for hw in horiz:
+            hy = hw.start[1]
+            hx0, hx1 = min(hw.start[0], hw.end[0]), max(hw.start[0], hw.end[0])
+            for vw in vert:
+                vx = vw.start[0]
+                vy0, vy1 = min(vw.start[1], vw.end[1]), max(vw.start[1], vw.end[1])
+                if hx0 < vx < hx1 and vy0 < hy < vy1 and (vx, hy) not in jset:
+                    d = math.hypot(scene_pos.x() - vx, scene_pos.y() - hy)
+                    if d <= best_d:
+                        best_d = d
+                        best_pt = (vx, hy)
+        return best_pt
+
+    def _wire_junction_at(self, pt: tuple[int, int]) -> bool:
+        """Return True if pt is a 4-way (or H+V endpoint) wire junction that can be split."""
+        if pt in self._pin_point_set():
+            return False
+        h_cnt = sum(
+            1 for w in self.doc.wires
+            if w.start[1] == w.end[1] and pt in (w.start, w.end)
+        )
+        v_cnt = sum(
+            1 for w in self.doc.wires
+            if w.start[0] == w.end[0] and pt in (w.start, w.end)
+        )
+        return h_cnt >= 2 and v_cnt >= 2
+
+    def join_crossing_at(self, pt: tuple[int, int]) -> bool:
+        """Convert a bare H x V wire crossing at pt into a connected 4-way junction."""
+        if self._bare_crossing_at(pt) is None:
+            return False
+        old_wires = [copy.deepcopy(w) for w in self.doc.wires]
+        split = split_wires_at_point(old_wires, pt)
+        new_wires = normalize_wires(split, self._pin_point_set())
+        if new_wires != old_wires:
+            self.undo_stack.push(
+                ReplaceWiresCommand(self.doc, old_wires, new_wires, self.rebuild, text="Make 4-way junction")
+            )
+            self.status_hint.emit(f"Created 4-way junction at ({pt[0]}, {pt[1]})")
+            return True
+        return False
+
+    def split_junction_at(self, pt: tuple[int, int]) -> bool:
+        """Separate a 4-way wire junction at pt back into two non-connected crossing wires."""
+        if not self._wire_junction_at(pt):
+            return False
+        old_wires = [copy.deepcopy(w) for w in self.doc.wires]
+        used = {w.id for w in old_wires}
+        h_segs = [w for w in old_wires if w.start[1] == w.end[1] and pt in (w.start, w.end)]
+        v_segs = [w for w in old_wires if w.start[0] == w.end[0] and pt in (w.start, w.end)]
+        remove_ids = {w.id for w in (*h_segs, *v_segs)}
+        kept = [copy.deepcopy(w) for w in old_wires if w.id not in remove_ids]
+
+        def _merge_pair(segs: list[WireDef], is_horiz: bool) -> WireDef:
+            coord = pt[1] if is_horiz else pt[0]
+            coords = [p[0] if is_horiz else p[1] for w in segs for p in (w.start, w.end)]
+            lo, hi = min(coords), max(coords)
+            s_pt = (lo, coord) if is_horiz else (coord, lo)
+            e_pt = (hi, coord) if is_horiz else (coord, hi)
+            lbl_src = next((w for w in segs if w.label), None)
+            wid = segs[0].id
+            if wid in {k.id for k in kept}:
+                n = 1
+                while f"w{n}" in used:
+                    n += 1
+                wid = f"w{n}"
+                used.add(wid)
+            return WireDef(
+                wid, s_pt, e_pt,
+                label=lbl_src.label if lbl_src else "",
+                label_offset=lbl_src.label_offset if lbl_src else None,
+            )
+
+        kept.append(_merge_pair(h_segs, True))
+        kept.append(_merge_pair(v_segs, False))
+        new_wires = normalize_wires(kept, self._pin_point_set())
+        if new_wires != old_wires:
+            self.undo_stack.push(
+                ReplaceWiresCommand(self.doc, old_wires, new_wires, self.rebuild, text="Split junction")
+            )
+            self.status_hint.emit(f"Separated crossing wires at ({pt[0]}, {pt[1]})")
+            return True
+        return False
+
     def _pin_point_set(self) -> set[tuple[int, int]]:
         return {c.pin_world_pos(p) for c in self.doc.components for p in self.doc.effective_pins(c)}
 
@@ -2345,7 +2921,7 @@ class SchematicScene(QGraphicsScene):
             return
         segs = [
             (a, b)
-            for a, b in manhattan_segments(self.wire_start, end_pt, self.wire_horizontal_first)
+            for a, b in self._wire_route_segments(self.wire_start, end_pt)
             if not self._is_segment_covered(a, b)
         ]
         if segs:
@@ -2358,7 +2934,12 @@ class SchematicScene(QGraphicsScene):
                     idx += 1
                 used.add(f"w{idx}")
                 added.append(WireDef(f"w{idx}", a, b))
-            new_wires = normalize_wires([*old_wires, *added], self._pin_point_set())
+            # If the new wire starts or ends on a bare crossing, split that crossing into a 4-way junction.
+            base_wires = list(old_wires)
+            for jpt in (self.wire_start, end_pt):
+                if jpt is not None and self._bare_crossing_at(jpt) is not None:
+                    base_wires = split_wires_at_point(base_wires, jpt)
+            new_wires = normalize_wires([*base_wires, *added], self._pin_point_set())
             if new_wires != old_wires:
                 self.undo_stack.push(
                     ReplaceWiresCommand(self.doc, old_wires, new_wires, self.rebuild, text="Add wire")
@@ -2410,6 +2991,13 @@ class SchematicScene(QGraphicsScene):
                 pin_pt = self._hit_pin(pos)
                 gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
                 self._last_cursor_pt = gpt
+                sym = self.doc.find_symbol(self.place_symbol_id)
+                init_params: dict[str, str] = {}
+                if sym and sym.custom_def:
+                    for pr in sym.custom_def.get("params", []):
+                        pname = str(pr.get("name", ""))
+                        if pname and pr.get("default") is not None:
+                            init_params[pname] = str(pr.get("default", ""))
                 comp = ComponentDef(
                     id=self.doc.next_comp_id(self.place_symbol_id),
                     symbol_id=self.place_symbol_id,
@@ -2418,6 +3006,7 @@ class SchematicScene(QGraphicsScene):
                     rotation_deg=self.place_rotation,
                     mirrored=self.place_mirrored,
                     model_name=_default_model_name(self.place_symbol_id),
+                    params=init_params,
                 )
                 self.undo_stack.push(AddComponentCommand(self.doc, comp, self.rebuild))
                 self.set_error_components(set())
@@ -2426,9 +3015,23 @@ class SchematicScene(QGraphicsScene):
 
             if self.mode == "wire":
                 pin_pt = self._hit_pin(pos)
+                cross_pt = self._nearest_bare_crossing(pos)
                 gpt = pin_pt if pin_pt is not None else snap_pt(pos.x(), pos.y())
+                # If clicking a bare crossing with no wire started, prefer the crossing when closer than any pin.
+                if self.wire_start is None and cross_pt is not None:
+                    d_cross = math.hypot(pos.x() - cross_pt[0], pos.y() - cross_pt[1])
+                    d_pin = math.hypot(pos.x() - pin_pt[0], pos.y() - pin_pt[1]) if pin_pt is not None else float("inf")
+                    if d_cross <= d_pin:
+                        self._last_cursor_pt = cross_pt
+                        self.join_crossing_at(cross_pt)
+                        event.accept()
+                        return
                 self._last_cursor_pt = gpt
                 if self.wire_start is None:
+                    if pin_pt is None and self._bare_crossing_at(gpt) is not None:
+                        self.join_crossing_at(gpt)
+                        event.accept()
+                        return
                     self.wire_start = gpt
                     self._update_wire_preview(gpt)
                 else:
@@ -2577,8 +3180,33 @@ class SchematicScene(QGraphicsScene):
                 for wx, wy in (c.pin_world_pos(p),)
             ]
             self._junctions = _junction_points_from(segs, pin_pts)
+            # Highlight live junction snaps where moving pins touch fixed pins or wires.
+            self._drag_snap_targets.clear()
+            if self.prefs.auto_junction_snap and self._drag_starts:
+                fixed_pins = {
+                    c.pin_world_pos(p)
+                    for c in self.doc.components
+                    if c.id not in self._drag_starts
+                    for p in self.doc.effective_pins(c)
+                }
+                for c in self.doc.components:
+                    if c.id not in self._drag_starts:
+                        continue
+                    for p in self.doc.effective_pins(c):
+                        wx, wy = c.pin_world_pos(p)
+                        mp = (wx + dx, wy + dy)
+                        if mp in fixed_pins:
+                            self._drag_snap_targets.append((mp, "pin"))
+                        elif any(point_on_segment(mp, s0, s1) for s0, s1 in segs if s0 != s1):
+                            # Check if this wire wasn't already solely attached to this moving component
+                            if any(
+                                w.id not in self._wire_drag_starts and point_on_segment(mp, updates.get(w.id, (w.start, w.end))[0], updates.get(w.id, (w.start, w.end))[1])
+                                for w in self.doc.wires
+                            ):
+                                self._drag_snap_targets.append((mp, "wire"))
         elif self._saved_junctions is not None:
             self._junctions = self._saved_junctions
+            self._drag_snap_targets.clear()
         self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -2792,6 +3420,89 @@ class SchematicScene(QGraphicsScene):
         wire_ids = {it.wire.id for it in self.selectedItems() if isinstance(it, WireItem)}
         if comp_ids or wire_ids:
             self.undo_stack.push(DeleteItemsCommand(self.doc, comp_ids, wire_ids, self.rebuild))
+
+    def copy_selection(self) -> int:
+        global _SCHEMATIC_CLIPBOARD
+        comps = [copy.deepcopy(it.comp) for it in self.selectedItems() if isinstance(it, ComponentItem)]
+        wires = [copy.deepcopy(it.wire) for it in self.selectedItems() if isinstance(it, WireItem)]
+        if not comps and not wires:
+            return 0
+        payload = {
+            "mixsim_schematic_clipboard": 1,
+            "components": [c.to_dict() for c in comps],
+            "wires": [w.to_dict() for w in wires],
+        }
+        _SCHEMATIC_CLIPBOARD = payload
+        self._paste_count = 0
+        try:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(json.dumps(payload))
+        except Exception:
+            pass
+        self.status_hint.emit(f"Copied {len(comps)} component(s) and {len(wires)} wire(s)")
+        return len(comps) + len(wires)
+
+    def paste_clipboard(self) -> int:
+        global _SCHEMATIC_CLIPBOARD
+        payload = _SCHEMATIC_CLIPBOARD
+        if payload is None:
+            try:
+                cb = QApplication.clipboard()
+                raw = cb.text() if cb is not None else ""
+                if raw and "mixsim_schematic_clipboard" in raw:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("mixsim_schematic_clipboard"):
+                        payload = parsed
+            except Exception:
+                payload = None
+        if not payload:
+            return 0
+        self._paste_count += 1
+        step = max(GRID, int(round(self.prefs.paste_offset / GRID)) * GRID)
+        dx = step * self._paste_count
+        dy = step * self._paste_count
+
+        used_comp_ids = {c.id for c in self.doc.components}
+        new_comps: list[ComponentDef] = []
+        for raw_c in payload.get("components", []):
+            c = ComponentDef.from_dict(raw_c)
+            sym = self.doc.find_symbol(c.symbol_id)
+            if sym and sym.custom_def and sym.custom_def.get("ref_prefix"):
+                prefix = str(sym.custom_def["ref_prefix"])
+            else:
+                prefix = "U" if c.symbol_id == "VERILOG" else ("G" if c.symbol_id == "GND" else c.symbol_id)
+            n = 1
+            while f"{prefix}{n}" in used_comp_ids:
+                n += 1
+            c.id = f"{prefix}{n}"
+            used_comp_ids.add(c.id)
+            c.position = (c.position[0] + dx, c.position[1] + dy)
+            new_comps.append(c)
+
+        used_wire_ids = {w.id for w in self.doc.wires}
+        new_wires: list[WireDef] = []
+        wn = 1
+        for raw_w in payload.get("wires", []):
+            w = WireDef.from_dict(raw_w)
+            while f"w{wn}" in used_wire_ids:
+                wn += 1
+            w.id = f"w{wn}"
+            used_wire_ids.add(w.id)
+            w.start = (w.start[0] + dx, w.start[1] + dy)
+            w.end = (w.end[0] + dx, w.end[1] + dy)
+            new_wires.append(w)
+
+        if not new_comps and not new_wires:
+            return 0
+        self.undo_stack.push(PasteItemsCommand(self.doc, new_comps, new_wires, self.rebuild))
+        self.status_hint.emit(f"Pasted {len(new_comps)} component(s) and {len(new_wires)} wire(s)")
+        return len(new_comps) + len(new_wires)
+
+    def duplicate_selection(self) -> int:
+        if self.copy_selection() == 0:
+            return 0
+        return self.paste_clipboard()
 
 
 _VK_SHORTCUTS = {
@@ -3019,12 +3730,23 @@ class SchematicView(QGraphicsView):
                 menu.addAction("Reset Label Position", lambda: sc.reset_label_position(item))
             menu.addAction("Properties...", lambda: sc.double_clicked_item.emit(item))
             menu.addSeparator()
+            menu.addAction("Copy (Ctrl+C)", sc.copy_selection)
+            menu.addAction("Duplicate (Ctrl+D)", sc.duplicate_selection)
             menu.addAction("Delete (Del)", sc.delete_selection)
         else:
+            cross_pt = sc._nearest_bare_crossing(scene_pos)
+            gpt = cross_pt if cross_pt is not None else snap_pt(scene_pos.x(), scene_pos.y())
+            if cross_pt is not None:
+                menu.addAction("Join Crossing (Make Junction)", lambda p=cross_pt: sc.join_crossing_at(p))
+                menu.addSeparator()
+            elif sc._wire_junction_at(gpt):
+                menu.addAction("Split Junction (Separate Wires)", lambda p=gpt: sc.split_junction_at(p))
+                menu.addSeparator()
             menu.addAction("Edit Net Label...", lambda: sc.double_clicked_item.emit(item))
             if item.wire.label_offset:
                 menu.addAction("Reset Label Position", lambda: sc.reset_label_position(item))
             menu.addSeparator()
+            menu.addAction("Copy (Ctrl+C)", sc.copy_selection)
             menu.addAction("Delete (Del)", sc.delete_selection)
         menu.exec(global_pos)
 
@@ -3082,6 +3804,26 @@ class SchematicView(QGraphicsView):
 
 def _hint_for_error(text: str) -> str:
     low = text.lower()
+    if "missing_symbol" in low:
+        return "Add or restore the referenced symbol definition in your workspace 'symbols/' folder."
+    if "missing_model_file" in low:
+        return "Import the referenced SPICE or Verilog model file into your workspace and re-run."
+    if "subckt_pin_mismatch" in low:
+        return "Open the symbol in Symbol Editor and match pin_order to the exact .subckt header port list."
+    if "verilog_port_mismatch" in low:
+        return "Open the symbol in Symbol Editor and click 'Auto-Detect Verilog Ports (Verilator)'."
+    if "bus_width_mismatch" in low:
+        return "Check that connected bus pins share the same bit width [MSB:LSB]."
+    if "digital_driver_conflict" in low:
+        return "Only one digital output may drive a net. Disconnect the extra driver."
+    if "unpowered_subckt" in low:
+        return "Connect the subcircuit power pins (e.g. VCC+/VCC-) to supply rails."
+    if "duplicate_ref" in low or "duplicate_component_id" in low:
+        return "Rename one of the components in the Inspector so every reference ID is unique."
+    if "path_traversal" in low:
+        return "Keep all model and symbol paths relative inside the active workspace directory."
+    if "invalid_schema" in low:
+        return "Validate the schematic or symbol JSON against the schema in schemas/."
     if "timestep too small" in low:
         return "The circuit changed too fast for the solver. Try switching Solver to 'High Stability (Gear)' and click Retry Sim, or add a small resistor in series with switches/capacitors."
     if "singular matrix" in low:
@@ -3138,12 +3880,14 @@ def parse_console_diagnostics(output_text: str, doc: Optional[SchematicDoc] = No
         m = diag_re.match(line)
         if m:
             sev, code, rest = m.group(1), m.group(2), m.group(3) or ""
-            comp_m = re.search(r"\bcomp=([A-Za-z0-9_]+)", rest)
-            pin_m = re.search(r"\bpin=([A-Za-z0-9_]+)", rest)
+            comp_m = re.search(r"\bcomp=([A-Za-z0-9_.:-]+)", rest)
+            pin_m = re.search(r"\bpin=([A-Za-z0-9_.\[\]+-]+)", rest)
             net_m = re.search(r"\bnet=([A-Za-z0-9_.\[\]]+)", rest)
-            msg_m = re.search(r"\bmsg=(.*)$", rest)
+            msg_m = re.search(r"\bmsg=(.*?)(?:\s+sug=|$)", rest)
+            sug_m = re.search(r"\bsug=(.*)$", rest)
             cids = [comp_m.group(1)] if comp_m else []
             msg = msg_m.group(1).strip() if msg_m else rest.strip()
+            sug = sug_m.group(1).strip() if sug_m else ""
             key = (code, msg, tuple(cids))
             if key not in seen:
                 seen.add(key)
@@ -3154,7 +3898,7 @@ def parse_console_diagnostics(output_text: str, doc: Optional[SchematicDoc] = No
                     comp_ids=cids,
                     pin_id=pin_m.group(1) if pin_m else "",
                     net_name=net_m.group(1) if net_m else "",
-                    hint=_hint_for_error(f"{code} {msg}"),
+                    hint=sug or _hint_for_error(f"{code} {msg}"),
                 ))
             continue
 
@@ -3557,21 +4301,26 @@ class SchematicEditorWindow(QMainWindow):
         self.sch_tabs.tabBar().customContextMenuRequested.connect(self._on_tab_context_menu)
         self.setCentralWidget(self.sch_tabs)
 
+        self._custom_symbols: dict[str, SymbolDef] = {}
+        self._custom_param_widgets: dict[str, tuple[str, QWidget]] = {}
+        self._symbol_editor_wins: list[QMainWindow] = []
         self._build_actions_and_menus()
         self._build_docks()
 
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Ready — press F7 to simulate")
         self._refresh_project_tree()
+        self.refresh_symbol_library()
 
         if initial_path:
             p = Path(initial_path)
-            if p.is_dir() or p.name == WORKSPACE_FILE:
+            if p.is_dir() or p.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE):
                 self.open_workspace_path(p)
             else:
                 self.load_file(p, check_dirty=False)
                 if self.workspace is not None:
                     self._refresh_project_tree()
+                    self.refresh_symbol_library()
         else:
             self._open_tab(make_rc_example(), None, fit=True)
 
@@ -3838,6 +4587,22 @@ class SchematicEditorWindow(QMainWindow):
         redo_act = self.undo_group.createRedoAction(self, "Redo")
         redo_act.setShortcut("Ctrl+Y")
 
+        copy_act = QAction("Copy", self)
+        copy_act.setShortcut("Ctrl+C")
+        copy_act.triggered.connect(lambda: self.scene.copy_selection())
+
+        paste_act = QAction("Paste", self)
+        paste_act.setShortcut("Ctrl+V")
+        paste_act.triggered.connect(lambda: self.scene.paste_clipboard())
+
+        dup_act = QAction("Duplicate", self)
+        dup_act.setShortcut("Ctrl+D")
+        dup_act.triggered.connect(lambda: self.scene.duplicate_selection())
+
+        prefs_act = QAction("Preferences...", self)
+        prefs_act.setShortcut("Ctrl+,")
+        prefs_act.triggered.connect(self._open_preferences)
+
         self.select_act = QAction("Select", self)
         self.select_act.setCheckable(True)
         self.select_act.setChecked(True)
@@ -3863,6 +4628,13 @@ class SchematicEditorWindow(QMainWindow):
         fit_act = QAction("Fit (F)", self)
         fit_act.triggered.connect(lambda: self.view.fit_all())
 
+        self.show_labels_act = QAction("Show Labels", self)
+        self.show_labels_act.setCheckable(True)
+        self.show_labels_act.setChecked(load_preferences().show_labels)
+        self.show_labels_act.setShortcut("L")
+        self.show_labels_act.setToolTip("Show or hide component and net labels (L)")
+        self.show_labels_act.toggled.connect(self._toggle_show_labels)
+
         self.sim_act = QAction("Simulate (F7)", self)
         self.sim_act.setShortcut("F7")
         self.sim_act.triggered.connect(lambda: self.run_simulation())
@@ -3886,10 +4658,16 @@ class SchematicEditorWindow(QMainWindow):
         em = self.menuBar().addMenu("&Edit")
         em.addActions([undo_act, redo_act])
         em.addSeparator()
+        em.addActions([copy_act, paste_act, dup_act])
+        em.addSeparator()
         em.addActions([self.select_act, self.wire_act, rot_act, mir_act, del_act])
+        em.addSeparator()
+        em.addAction(prefs_act)
 
         vm = self.menuBar().addMenu("&View")
         vm.addActions([zoom_in_act, zoom_out_act, fit_act])
+        vm.addSeparator()
+        vm.addAction(self.show_labels_act)
 
         self.window_menu = self.menuBar().addMenu("&Window")
         self.window_menu.addAction("New Schematic Window", lambda: self._open_schematic_in_new_window(self.current_path) if self.current_path else None)
@@ -3905,10 +4683,28 @@ class SchematicEditorWindow(QMainWindow):
         tb.addSeparator()
         tb.addActions([undo_act, redo_act])
         tb.addSeparator()
-        tb.addActions([self.select_act, self.wire_act, rot_act, mir_act, del_act, fit_act])
+        tb.addActions([self.select_act, self.wire_act, rot_act, mir_act, del_act, fit_act, self.show_labels_act])
         tb.addSeparator()
         tb.addActions([self.sim_act, self.stop_act])
         self.addToolBar(tb)
+
+    def _toggle_show_labels(self, visible: bool) -> None:
+        for t in self._tabs:
+            if not sip.isdeleted(t.scene):
+                t.scene.set_show_labels(visible)
+
+    def _open_preferences(self) -> None:
+        dlg = PreferencesDialog(self, on_apply=self.apply_preferences)
+        dlg.exec()
+
+    def apply_preferences(self, prefs: MixSimPreferences) -> None:
+        if hasattr(self, "show_labels_act"):
+            self.show_labels_act.blockSignals(True)
+            self.show_labels_act.setChecked(prefs.show_labels)
+            self.show_labels_act.blockSignals(False)
+        for t in self._tabs:
+            if not sip.isdeleted(t.scene):
+                t.scene.apply_preferences(prefs)
 
     def _open_project_hub(self) -> None:
         from app import MixSimWindow
@@ -3953,6 +4749,96 @@ class SchematicEditorWindow(QMainWindow):
                     any_visible = True
             _cat_lbl.setVisible(any_visible)
             cat_grid.setVisible(any_visible)
+        if hasattr(self, "_custom_sym_items"):
+            any_custom = False
+            for sym_id, sym_name, btn in self._custom_sym_items:
+                show = (not q) or (q in sym_id.lower()) or (q in sym_name.lower())
+                btn.setVisible(show)
+                if show:
+                    any_custom = True
+            self._custom_sym_lbl.setVisible(any_custom)
+            self._custom_sym_wrap.setVisible(any_custom)
+
+    def _open_new_symbol_editor(self) -> None:
+        from symbol_editor import SymbolEditorWindow
+
+        win = SymbolEditorWindow(workspace=self.workspace)
+        win.symbol_saved.connect(lambda _p, _id: self.refresh_symbol_library())
+        self._symbol_editor_wins.append(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _select_custom_symbol_for_place(self, sym: SymbolDef) -> None:
+        # Ensure custom symbol geometry/pins are registered in active schematic doc.
+        replaced = False
+        for i, existing in enumerate(self.doc.symbols):
+            if existing.id == sym.id:
+                self.doc.symbols[i] = copy.deepcopy(sym)
+                replaced = True
+                break
+        if not replaced:
+            self.doc.symbols.append(copy.deepcopy(sym))
+        self.scene.set_mode("place", sym.id)
+
+    def refresh_symbol_library(self) -> None:
+        """Reload workspace *.symbol.json assets into the Parts dock and active tabs."""
+        self._custom_symbols.clear()
+        if not hasattr(self, "_custom_sym_grid"):
+            return
+        for _sid, _sname, old_btn in self._custom_sym_items:
+            self.parts_group.removeButton(old_btn)
+            self._part_buttons.pop(_sid, None)
+            old_btn.deleteLater()
+        self._custom_sym_items.clear()
+        while self._custom_sym_grid.count():
+            item = self._custom_sym_grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        if self.workspace is None:
+            self._custom_sym_lbl.setVisible(False)
+            self._custom_sym_wrap.setVisible(False)
+            return
+
+        defs = self.workspace.load_symbol_definitions()
+        for idx, raw in enumerate(defs):
+            try:
+                sym = symbol_def_from_custom_json(raw)
+            except Exception:
+                continue
+            self._custom_symbols[sym.id] = sym
+            # Update any matching symbol definitions already embedded in open tabs.
+            for tab in self._tabs:
+                for si, existing in enumerate(tab.doc.symbols):
+                    if existing.id == sym.id:
+                        tab.doc.symbols[si] = copy.deepcopy(sym)
+                        break
+
+            btn = QToolButton()
+            btn.setCheckable(True)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setIcon(_render_symbol_icon(sym, 38))
+            btn.setIconSize(QSize(38, 38))
+            short = sym.name if len(sym.name) <= 14 else sym.name[:13] + "…"
+            btn.setText(f"{short}\n({sym.id.split(':')[-1]})")
+            btn.setToolTip(f"{sym.name}\nID: {sym.id}\nBackend: {raw.get('backend', '')}")
+            btn.setMinimumSize(0, 84)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setStyleSheet(self._part_tile_style)
+            btn.clicked.connect(lambda _checked, s=sym: self._select_custom_symbol_for_place(s))
+            self.parts_group.addButton(btn)
+            self._part_buttons[sym.id] = btn
+            self._custom_sym_grid.addWidget(btn, idx // 2, idx % 2)
+            self._custom_sym_items.append((sym.id, sym.name, btn))
+
+        self._custom_sym_grid.setColumnStretch(0, 1)
+        self._custom_sym_grid.setColumnStretch(1, 1)
+        has_any = bool(self._custom_sym_items)
+        self._custom_sym_lbl.setVisible(has_any)
+        self._custom_sym_wrap.setVisible(has_any)
+        if hasattr(self, "parts_search") and self.parts_search.text().strip():
+            self._filter_parts(self.parts_search.text())
 
     def _card_frame(self) -> tuple[QFrame, QVBoxLayout]:
         card = QFrame()
@@ -4061,6 +4947,42 @@ class SchematicEditorWindow(QMainWindow):
         self._part_buttons: dict[str, QToolButton] = {}
         self._part_categories: list[tuple[QLabel, QWidget, list[tuple[str, str, QToolButton]]]] = []
 
+        # Collect extended generic built-in symbols from C++ core catalog.
+        legacy_ids = set(sym_by_id.keys())
+        ext_by_cat: dict[str, list[dict]] = {}
+        for raw in load_builtin_catalog():
+            rid = str(raw.get("id", ""))
+            short_id = rid.rsplit(":", 1)[-1]
+            if short_id in legacy_ids:
+                continue
+            ext_by_cat.setdefault(str(raw.get("category", "passive")), []).append(raw)
+
+        cat_map = {
+            "PASSIVES": "passive",
+            "SOURCES & POWER": "source",
+            "SEMICONDUCTORS": "semiconductor",
+            "BLOCKS & SWITCHES": "switch",
+        }
+        rendered_ext_cats: set[str] = set()
+
+        def _make_tile(sym_obj: SymbolDef, display: str, tip: str, on_click) -> QToolButton:
+            btn = QToolButton()
+            btn.setCheckable(True)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setIcon(_render_symbol_icon(sym_obj, 38))
+            btn.setIconSize(QSize(38, 38))
+            short_lbl = display if len(display) <= 15 else display[:14] + "…"
+            badge = sym_obj.id.rsplit(":", 1)[-1]
+            btn.setText(f"{short_lbl}\n({badge})")
+            btn.setToolTip(tip)
+            btn.setMinimumSize(0, 84)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setStyleSheet(tile_style)
+            btn.clicked.connect(on_click)
+            self.parts_group.addButton(btn)
+            self._part_buttons[sym_obj.id] = btn
+            return btn
+
         for cat_name, ids in categories:
             cat_lbl = QLabel(cat_name)
             cat_lbl.setStyleSheet(
@@ -4073,34 +4995,98 @@ class SchematicEditorWindow(QMainWindow):
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setSpacing(6)
             cat_items: list[tuple[str, str, QToolButton]] = []
-            for idx, sid in enumerate(ids):
+            idx = 0
+            for sid in ids:
                 sym = sym_by_id.get(sid)
                 if sym is None:
                     continue
-                btn = QToolButton()
-                btn.setCheckable(True)
-                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-                btn.setIcon(_render_symbol_icon(sym, 38))
-                btn.setIconSize(QSize(38, 38))
                 display = part_short.get(sid, sym.name)
-                btn.setText(f"{display}\n({sid})")
-                btn.setToolTip(part_tips.get(sid, sym.name))
-                btn.setMinimumSize(0, 84)
-                btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-                btn.setStyleSheet(tile_style)
-                btn.clicked.connect(lambda _checked, s=sid: self.scene.set_mode("place", s))
-                self.parts_group.addButton(btn)
-                self._part_buttons[sid] = btn
+                btn = _make_tile(
+                    sym, display, part_tips.get(sid, sym.name),
+                    lambda _checked, s=sid: self.scene.set_mode("place", s),
+                )
                 grid.addWidget(btn, idx // 2, idx % 2)
                 cat_items.append((sid, f"{sym.name} {display}", btn))
+                idx += 1
+
+            ext_key = cat_map.get(cat_name, "")
+            if ext_key and ext_key in ext_by_cat:
+                rendered_ext_cats.add(ext_key)
+                for raw in ext_by_cat[ext_key]:
+                    gsym = symbol_def_from_custom_json(raw)
+                    tip = f"{gsym.name}\n{raw.get('description', '')}\nBackend: {raw.get('backend', '')}"
+                    btn = _make_tile(
+                        gsym, gsym.name, tip,
+                        lambda _checked, s=gsym: self._select_custom_symbol_for_place(s),
+                    )
+                    tags_txt = " ".join(str(t) for t in raw.get("tags", []))
+                    grid.addWidget(btn, idx // 2, idx % 2)
+                    cat_items.append((gsym.id, f"{gsym.name} {tags_txt}", btn))
+                    idx += 1
+
             grid.setColumnStretch(0, 1)
             grid.setColumnStretch(1, 1)
             parts_body_lay.addWidget(grid_wrap)
             self._part_categories.append((cat_lbl, grid_wrap, cat_items))
 
+        # Additional generic categories (Analog ICs & Magnetics, Digital Logic, etc.)
+        for ckey, clabel in CATEGORY_ORDER:
+            if ckey in rendered_ext_cats or ckey not in ext_by_cat:
+                continue
+            cat_lbl = QLabel(clabel)
+            cat_lbl.setStyleSheet(
+                "color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.8px; padding-left: 2px;"
+            )
+            parts_body_lay.addWidget(cat_lbl)
+            grid_wrap = QWidget()
+            grid = QGridLayout(grid_wrap)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setSpacing(6)
+            cat_items = []
+            for idx, raw in enumerate(ext_by_cat[ckey]):
+                gsym = symbol_def_from_custom_json(raw)
+                tip = f"{gsym.name}\n{raw.get('description', '')}\nBackend: {raw.get('backend', '')}"
+                btn = _make_tile(
+                    gsym, gsym.name, tip,
+                    lambda _checked, s=gsym: self._select_custom_symbol_for_place(s),
+                )
+                tags_txt = " ".join(str(t) for t in raw.get("tags", []))
+                grid.addWidget(btn, idx // 2, idx % 2)
+                cat_items.append((gsym.id, f"{gsym.name} {tags_txt}", btn))
+            grid.setColumnStretch(0, 1)
+            grid.setColumnStretch(1, 1)
+            parts_body_lay.addWidget(grid_wrap)
+            self._part_categories.append((cat_lbl, grid_wrap, cat_items))
+
+        self._parts_body_lay = parts_body_lay
+        self._custom_sym_lbl = QLabel("CUSTOM SYMBOLS")
+        self._custom_sym_lbl.setStyleSheet(
+            "color: #4cc9f0; font-size: 10px; font-weight: bold; letter-spacing: 0.8px; padding-left: 2px;"
+        )
+        self._custom_sym_wrap = QWidget()
+        self._custom_sym_grid = QGridLayout(self._custom_sym_wrap)
+        self._custom_sym_grid.setContentsMargins(0, 0, 0, 0)
+        self._custom_sym_grid.setSpacing(6)
+        self._custom_sym_lbl.setVisible(False)
+        self._custom_sym_wrap.setVisible(False)
+        self._custom_sym_items: list[tuple[str, str, QToolButton]] = []
+        self._part_tile_style = tile_style
+        parts_body_lay.addWidget(self._custom_sym_lbl)
+        parts_body_lay.addWidget(self._custom_sym_wrap)
+
         parts_body_lay.addStretch(1)
         parts_scroll.setWidget(parts_body)
         ptl.addWidget(parts_scroll, stretch=1)
+
+        lib_bar = QHBoxLayout()
+        lib_bar.setSpacing(4)
+        new_sym_btn = QPushButton("New Symbol…")
+        new_sym_btn.clicked.connect(self._open_new_symbol_editor)
+        ref_sym_btn = QPushButton("Refresh")
+        ref_sym_btn.clicked.connect(self.refresh_symbol_library)
+        lib_bar.addWidget(new_sym_btn, stretch=1)
+        lib_bar.addWidget(ref_sym_btn)
+        ptl.addLayout(lib_bar)
 
         parts_hint = QLabel("Tip: Press R to rotate · M to mirror · Esc to cancel")
         parts_hint.setWordWrap(True)
@@ -4240,8 +5226,25 @@ class SchematicEditorWindow(QMainWindow):
         for key, (lbl, ed) in self.c_io_rows.items():
             if key != "clk_hz":
                 self.c_io_adv_form.addRow(lbl, ed)
+        self.c_custom_params_box = QWidget()
+        self.c_custom_params_form = QFormLayout(self.c_custom_params_box)
+        self.c_custom_params_form.setContentsMargins(0, 2, 0, 2)
+        self.c_custom_params_box.setVisible(False)
+
+        self.c_pin_order_lbl = QLabel("")
+        self.c_pin_order_lbl.setWordWrap(True)
+        self.c_pin_order_lbl.setStyleSheet(
+            "color: #8ea0b8; font-size: 10px; background: #121821; "
+            "border: 1px solid #243041; border-radius: 4px; padding: 3px 6px;"
+        )
+        self.c_pin_order_lbl.setVisible(False)
+        self.c_pin_order_title = QLabel("Pin Order")
+        self.c_pin_order_title.setVisible(False)
+
         cf.addRow(self.c_io_adv_btn)
         cf.addRow(self.c_io_adv_box)
+        cf.addRow(self.c_custom_params_box)
+        cf.addRow(self.c_pin_order_title, self.c_pin_order_lbl)
         cf.addRow("Rotation", self.c_rot_combo)
         cf.addRow("", self.c_mirror_chk)
         unit_hint = QLabel("Units: k=10³, Meg=10⁶, m=10⁻³, u=10⁻⁶, n=10⁻⁹, p=10⁻¹²")
@@ -4439,6 +5442,7 @@ class SchematicEditorWindow(QMainWindow):
         brg_lay.addWidget(self.s_brg_summary_lbl)
 
         self.s_brg_adv_box = QWidget()
+        self.s_brg_adv_box.setObjectName("transparentContainer")
         brg_form = QFormLayout(self.s_brg_adv_box)
         brg_form.setContentsMargins(0, 4, 0, 0)
         brg_form.setSpacing(6)
@@ -4555,6 +5559,7 @@ class SchematicEditorWindow(QMainWindow):
 
     def _pair_row(self, a: QWidget, b: QWidget) -> QWidget:
         w = QWidget()
+        w.setObjectName("transparentContainer")
         lay = QHBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(a)
@@ -4611,10 +5616,10 @@ class SchematicEditorWindow(QMainWindow):
         if btn is not None:
             btn.setChecked(True)
         descs = {
-            "tran": "Time-domain waveform simulation",
-            "ac": "Small-signal frequency response sweep",
-            "dc": "Sweeps a source voltage or current",
-            "op": "Steady-state DC bias point",
+            "tran": "Time-domain waveform simulation (voltage/current vs time)",
+            "ac": "Small-signal frequency response — needs an AC source (e.g. V_AC)",
+            "dc": "Sweeps a named DC source (e.g. V1) across start → stop",
+            "op": "Steady-state DC bias point — computes node voltages & currents table",
         }
         self.s_mode_desc.setText(descs.get(kind, ""))
         for w in (*self.s_tran_lbls, self.s_tstep_edit, self.s_tstop_edit, self.s_tmax_edit):
@@ -4679,13 +5684,15 @@ class SchematicEditorWindow(QMainWindow):
 
     def open_workspace_path(self, path: Path) -> None:
         try:
-            if (path.is_file() and path.name == WORKSPACE_FILE) or (path / WORKSPACE_FILE).is_file():
+            if (path.is_file() and path.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE)) or (
+                (path / WORKSPACE_FILE_V2).is_file() or (path / WORKSPACE_FILE).is_file()
+            ):
                 ws = open_workspace(path)
             else:
                 ans = QMessageBox.question(
                     self,
                     "Initialize Workspace",
-                    f"No {WORKSPACE_FILE} found in:\n{path}\n\nInitialize it as a MixSim workspace?",
+                    f"No {WORKSPACE_FILE_V2} found in:\n{path}\n\nInitialize it as a MixSim workspace?",
                 )
                 if ans != QMessageBox.StandardButton.Yes:
                     return
@@ -4728,6 +5735,7 @@ class SchematicEditorWindow(QMainWindow):
         elif target_tab is not None:
             self.sch_tabs.setCurrentWidget(target_tab.view)
         self._refresh_project_tree()
+        self.refresh_symbol_library()
         self.statusBar().showMessage(f"Workspace opened: {ws.name}")
 
     def _close_workspace(self) -> None:
@@ -5009,12 +6017,50 @@ class SchematicEditorWindow(QMainWindow):
             self._set_pair_visible(lbl, ed, is_src and mode == "Sine")
         self._set_pair_visible(self.c_src_custom_lbl, self.c_src_custom_edit, is_src and mode == "Custom")
 
+    def _rebuild_custom_param_fields(self, c: ComponentDef) -> None:
+        while self.c_custom_params_form.rowCount():
+            self.c_custom_params_form.removeRow(0)
+        self._custom_param_widgets.clear()
+        sym = self.doc.find_symbol(c.symbol_id)
+        if not sym or not sym.custom_def:
+            self.c_custom_params_box.setVisible(False)
+            return
+        params_spec = sym.custom_def.get("params", [])
+        if not params_spec:
+            self.c_custom_params_box.setVisible(False)
+            return
+        for pr in params_spec:
+            pname = str(pr.get("name", ""))
+            if not pname:
+                continue
+            ptype = str(pr.get("type", "string"))
+            unit = str(pr.get("unit", ""))
+            label = f"{pname} ({unit})" if unit else pname
+            cur_val = str(c.params.get(pname, pr.get("default", "")))
+            if ptype == "bool":
+                w: QWidget = QCheckBox()
+                w.setChecked(cur_val.lower() in ("1", "true", "yes"))
+            elif ptype == "enum" and pr.get("options"):
+                w = QComboBox()
+                w.addItems([str(o) for o in pr["options"]])
+                w.setCurrentText(cur_val)
+            else:
+                w = QLineEdit(cur_val)
+                w.returnPressed.connect(self._apply_component)
+            if pr.get("description"):
+                w.setToolTip(str(pr["description"]))
+            self.c_custom_params_form.addRow(label, w)
+            self._custom_param_widgets[pname] = (ptype, w)
+        self.c_custom_params_box.setVisible(bool(self._custom_param_widgets))
+
     def _configure_comp_fields(self, c: ComponentDef) -> None:
         sid = c.symbol_id
+        sym = self.doc.find_symbol(sid)
+        is_custom = bool(sym and sym.custom_def)
         is_src = sid in ("V", "I")
         is_model = sid in _MODEL_PLACEHOLDERS
         is_verilog = sid == "VERILOG"
-        is_val = sid in _PARAM_SYMBOLS or (not is_src and not is_model and not is_verilog and sid != "GND")
+        is_val = (not is_custom) and (sid in _PARAM_SYMBOLS or (not is_src and not is_model and not is_verilog and sid != "GND"))
 
         if is_val:
             label, ph = _PARAM_SYMBOLS.get(sid, ("Value", ""))
@@ -5075,6 +6121,19 @@ class SchematicEditorWindow(QMainWindow):
             self.c_io_adv_btn.setChecked(False)
         else:
             self.c_io_adv_box.setVisible(self.c_io_adv_btn.isChecked())
+        self._set_pair_visible(self.c_pin_order_title, self.c_pin_order_lbl, False)
+        self._rebuild_custom_param_fields(c)
+        if sym and sym.custom_def and len(self.doc.effective_pins(c)) > 1:
+            pins = self.doc.effective_pins(c)
+            binding = sym.custom_def.get("binding", {})
+            order = binding.get("pin_order") if isinstance(binding, dict) else None
+            if isinstance(order, list) and order:
+                by_id = {p.id: p for p in pins}
+                parts = [f"{i + 1}: {by_id[pid].name if pid in by_id else pid}" for i, pid in enumerate(order)]
+            else:
+                parts = [f"{i + 1}: {p.name or p.id}" for i, p in enumerate(pins)]
+            self.c_pin_order_lbl.setText("  ·  ".join(parts))
+            self._set_pair_visible(self.c_pin_order_title, self.c_pin_order_lbl, True)
 
     def _refresh_inspector(self) -> None:
         if sip.isdeleted(self.scene) or sip.isdeleted(self.comp_box):
@@ -5289,8 +6348,16 @@ class SchematicEditorWindow(QMainWindow):
                     params[key] = raw
                 else:
                     params.pop(key, None)
-        elif sid != "GND":
+        elif sid != "GND" and not self._custom_param_widgets:
             value = self.c_val_edit.text().strip()
+
+        for pname, (ptype, w) in self._custom_param_widgets.items():
+            if isinstance(w, QCheckBox):
+                params[pname] = "true" if w.isChecked() else "false"
+            elif isinstance(w, QComboBox):
+                params[pname] = w.currentText()
+            elif isinstance(w, QLineEdit):
+                params[pname] = w.text().strip()
 
         updated = ComponentDef(
             id=new_id,
@@ -5635,6 +6702,17 @@ class SchematicEditorWindow(QMainWindow):
             self.console.setPlainText(f"mixsim-cli not found at {CLI_EXE}. Build with cmake first.")
             return
 
+        # Automatically apply pending Simulation Setup edits (e.g. switching Tran/AC/DC/OP)
+        # so pressing F7 always runs the analysis mode currently visible in the Inspector.
+        if hasattr(self, "sim_box") and self.sim_box.isVisible():
+            try:
+                cur_kind = self._current_analysis_kind()
+                existing_ad = next((d for d in self.doc.directives if d.type in ("tran", "ac", "dc", "op")), None)
+                if existing_ad is None or existing_ad.type != cur_kind:
+                    self._apply_sim_setup()
+            except Exception:
+                pass
+
         self.scene.set_error_components(set())
         self.error_list.clear()
         self.console_tabs.setTabText(0, "Issues (0)")
@@ -5684,6 +6762,8 @@ class SchematicEditorWindow(QMainWindow):
         proc.errorOccurred.connect(self._on_sim_error)
         self._proc = proc
         args = ["--schematic", str(sch_path), "--work-dir", str(work_dir), "--out", str(self._sim_out_bin)]
+        if self.workspace is not None:
+            args.extend(["--workspace", str(self.workspace.root)])
         if preset:
             args.extend(["--preset", preset])
         proc.start(str(CLI_EXE), args)
@@ -5754,10 +6834,13 @@ def main() -> int:
         win.show()
         return app.exec()
     p = Path(init_path)
-    if p.is_dir() or p.name == WORKSPACE_FILE:
+    if p.is_dir() or p.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE):
         from app import WorkspaceWindow
 
-        ws = open_workspace(p) if (p.is_file() or (p / WORKSPACE_FILE).is_file()) else init_workspace(p)
+        has_ws = (p.is_file() and p.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE)) or (
+            (p / WORKSPACE_FILE_V2).is_file() or (p / WORKSPACE_FILE).is_file()
+        )
+        ws = open_workspace(p) if has_ws else init_workspace(p)
         win = WorkspaceWindow(ws)
     else:
         win = SchematicEditorWindow(p)

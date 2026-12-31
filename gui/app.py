@@ -45,7 +45,10 @@ if str(_GUI_DIR) not in sys.path:
 
 from waveform_viewer import DARK_STYLESHEET  # noqa: E402
 from workspace import (  # noqa: E402
+    SPICE_EXTS,
+    VERILOG_EXTS,
     WORKSPACE_FILE,
+    WORKSPACE_FILE_V2,
     Workspace,
     create_workspace,
     init_workspace,
@@ -163,6 +166,7 @@ class WorkspaceWindow(QMainWindow):
         self.workspace = workspace
         self._hub_win = hub_win
         self._schematic_wins: dict[Path, QMainWindow] = {}
+        self._symbol_wins: dict[str, QMainWindow] = {}
         self._verilog_wins: dict[Path, QMainWindow] = {}
         self._wf_wins: list[QMainWindow] = []
 
@@ -199,6 +203,9 @@ class WorkspaceWindow(QMainWindow):
 
         switch_btn = QPushButton("Switch Workspace…")
         switch_btn.clicked.connect(self._open_hub)
+        prefs_btn = QPushButton("Preferences…")
+        prefs_btn.clicked.connect(self._open_preferences)
+        hdr.addWidget(prefs_btn)
         hdr.addWidget(switch_btn)
         layout.addLayout(hdr)
 
@@ -207,6 +214,7 @@ class WorkspaceWindow(QMainWindow):
         bar.setSpacing(6)
         for label, handler in (
             ("New Schematic…", self.new_schematic),
+            ("New Symbol…", self.new_symbol),
             ("New Verilog…", self.new_verilog),
             ("Import File…", self.import_file),
             ("Refresh", self.refresh),
@@ -245,6 +253,19 @@ class WorkspaceWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.refresh()
+        self.gui_sync = None
+        try:
+            from gui_sync import GuiSyncBridge
+
+            self.gui_sync = GuiSyncBridge(self)
+            self.gui_sync.start()
+        except Exception:
+            self.gui_sync = None
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.gui_sync is not None:
+            self.gui_sync.stop()
+        super().closeEvent(event)
 
     def _open_hub(self) -> None:
         if self._hub_win is None or sip.isdeleted(self._hub_win):
@@ -254,26 +275,33 @@ class WorkspaceWindow(QMainWindow):
         self._hub_win.activateWindow()
 
     def _sections(self) -> list[tuple[str, str, list[Path]]]:
-        """Workspace categories displayed in the tree. Add future types here."""
+        """Workspace categories displayed in the tree (v2 + legacy compatible)."""
         ws = self.workspace
         return [
+            ("Symbols", "symbol", ws.list_symbols()),
+            ("SPICE Models", "spice", ws.list_spice_models()),
+            ("Verilog Models", "rtl", ws.list_verilog_models()),
             ("Schematics", "schematic", ws.list_schematics()),
-            ("Verilog (RTL)", "rtl", ws.list_rtl()),
-            ("Waveforms & Results", "waveform", ws.list_sim_results()),
+            ("Runs & Waveforms", "waveform", ws.list_runs()),
         ]
 
     @staticmethod
     def _type_label(path: Path) -> str:
         low = path.name.lower()
+        if low.endswith(".symbol.json"):
+            return "Symbol"
         if low.endswith(".gtkw.json"):
             return "Waveform Session"
+        ext = path.suffix.lower()
+        if ext in SPICE_EXTS:
+            return "SPICE Model"
         return {
             ".json": "Schematic",
             ".v": "Verilog",
             ".sv": "SystemVerilog",
             ".bin": "Waveform",
             ".mxsw": "Waveform",
-        }.get(path.suffix.lower(), path.suffix.lstrip(".").upper() or "File")
+        }.get(ext, ext.lstrip(".").upper() or "File")
 
     def refresh(self) -> None:
         self.tree.clear()
@@ -303,27 +331,106 @@ class WorkspaceWindow(QMainWindow):
 
     def open_item(self, path: Path) -> QMainWindow | None:
         low = path.name.lower()
+        if low.endswith(".symbol.json"):
+            return self.open_symbol(path)
         if low.endswith(".gtkw.json"):
             return self.open_waveform_session(path)
         ext = path.suffix.lower()
         if ext == ".json":
             return self.open_schematic(path)
-        if ext in (".v", ".sv"):
+        if ext in SPICE_EXTS:
+            return self.open_spice_model(path)
+        if ext in VERILOG_EXTS:
             return self.open_verilog(path)
         if ext in (".bin", ".mxsw"):
             return self.open_waveform(path)
         return None
 
+    def _notify_symbols_changed(self) -> None:
+        self.refresh()
+        for win in list(self._schematic_wins.values()):
+            if not sip.isdeleted(win) and hasattr(win, "refresh_symbol_library"):
+                win.refresh_symbol_library()
+
+    def open_symbol(self, path: Optional[Path] = None) -> QMainWindow:
+        from symbol_editor import SymbolEditorWindow
+
+        key = str(path.resolve()) if path is not None else "__new__"
+        if path is not None:
+            existing = self._symbol_wins.get(key)
+            if existing is not None and not sip.isdeleted(existing) and existing.isVisible():
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+        win = SymbolEditorWindow(workspace=self.workspace, symbol_path=path)
+        win.symbol_saved.connect(lambda _p, _id: self._notify_symbols_changed())
+        if path is not None:
+            self._symbol_wins[key] = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def new_symbol(self) -> QMainWindow:
+        return self.open_symbol(None)
+
+    def open_spice_model(self, path: Path) -> QMainWindow:
+        win = RawToolsWindow(self)
+        win.setWindowTitle(f"MixSim SPICE Model — {path.name}")
+        win.netlist_edit.setPlainText(path.read_text(encoding="utf-8", errors="replace"))
+        win.tabs.setCurrentIndex(0)
+        self._wf_wins.append(win)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def _open_preferences(self) -> None:
+        from preferences import PreferencesDialog
+
+        dlg = PreferencesDialog(self, on_apply=self._apply_preferences_to_windows)
+        dlg.exec()
+
+    def _apply_preferences_to_windows(self, prefs) -> None:
+        seen: set[int] = set()
+        for win in list(self._schematic_wins.values()):
+            if not sip.isdeleted(win) and id(win) not in seen and hasattr(win, "apply_preferences"):
+                seen.add(id(win))
+                win.apply_preferences(prefs)
+        for win in list(self._wf_wins):
+            if not sip.isdeleted(win) and hasattr(win, "apply_preferences"):
+                win.apply_preferences(prefs)
+
     def open_schematic(self, path: Path) -> QMainWindow:
-        """Open a schematic in its own independent editor window."""
+        """Open a schematic as a new tab in the currently open editor window (or create one)."""
         from schematic_editor import SchematicEditorWindow
 
         resolved = path.resolve()
+        # Clean up dead references first.
+        for k in list(self._schematic_wins):
+            w = self._schematic_wins[k]
+            if sip.isdeleted(w) or not w.isVisible():
+                del self._schematic_wins[k]
+
         existing = self._schematic_wins.get(resolved)
         if existing is not None and not sip.isdeleted(existing) and existing.isVisible():
+            existing.load_file(resolved, check_dirty=False, in_new_tab=True)
             existing.raise_()
             existing.activateWindow()
             return existing
+
+        # Reuse any open schematic editor window belonging to this workspace as a tabbed host.
+        host = next(
+            (w for w in self._schematic_wins.values() if not sip.isdeleted(w) and w.isVisible()),
+            None,
+        )
+        if host is not None:
+            host.load_file(resolved, check_dirty=False, in_new_tab=True)
+            self._schematic_wins[resolved] = host
+            host.raise_()
+            host.activateWindow()
+            return host
+
         win = SchematicEditorWindow(resolved, workspace=self.workspace)
         win.file_saved.connect(lambda _p: self.refresh())
         win.simulation_finished.connect(lambda _p: self.refresh())
@@ -412,7 +519,10 @@ class WorkspaceWindow(QMainWindow):
 
     def import_file(self) -> None:
         src, _ = QFileDialog.getOpenFileName(
-            self, "Import into Workspace", "", "Project Files (*.json *.v *.sv);;All Files (*)"
+            self,
+            "Import into Workspace",
+            "",
+            "Project Files (*.json *.symbol.json *.lib *.sub *.cir *.sp *.mod *.inc *.v *.sv);;All Files (*)",
         )
         if not src:
             return
@@ -421,7 +531,7 @@ class WorkspaceWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Import Failed", str(exc))
             return
-        self.refresh()
+        self._notify_symbols_changed()
 
     def _duplicate_schematic(self, path: Path) -> None:
         name, ok = QInputDialog.getText(
@@ -469,7 +579,20 @@ class WorkspaceWindow(QMainWindow):
         resolved = path.resolve()
         win = self._schematic_wins.pop(resolved, None)
         if win is not None and not sip.isdeleted(win):
-            win.close()
+            tabs = getattr(win, "_tabs", [])
+            if len(tabs) > 1:
+                for i, t in enumerate(list(tabs)):
+                    if t.path and t.path.resolve() == resolved:
+                        win.sch_tabs.removeTab(i)
+                        tabs.pop(i)
+                        if not sip.isdeleted(t.undo_stack):
+                            win.undo_group.removeStack(t.undo_stack)
+                        t.view.deleteLater()
+                        win._persist_open_tabs()
+                        win._update_title()
+                        break
+            else:
+                win.close()
         self.refresh()
 
     def _on_context_menu(self, pos) -> None:
@@ -479,9 +602,13 @@ class WorkspaceWindow(QMainWindow):
         if data and data[0] == "file":
             fpath = Path(data[1])
             low = fpath.name.lower()
-            if low.endswith(".json") and not low.endswith(".gtkw.json"):
+            if low.endswith(".symbol.json"):
+                menu.addAction("Edit Symbol", lambda: self.open_symbol(fpath))
+            elif low.endswith(".json") and not low.endswith(".gtkw.json"):
                 menu.addAction("Open", lambda: self.open_schematic(fpath))
                 menu.addAction("Duplicate…", lambda: self._duplicate_schematic(fpath))
+            elif fpath.suffix.lower() in SPICE_EXTS:
+                menu.addAction("View / Test", lambda: self.open_spice_model(fpath))
             elif low.endswith((".v", ".sv")):
                 menu.addAction("Edit", lambda: self.open_verilog(fpath))
             elif low.endswith((".bin", ".mxsw")):
@@ -493,6 +620,7 @@ class WorkspaceWindow(QMainWindow):
             menu.addAction("Delete", lambda: self._delete_file(fpath))
         else:
             menu.addAction("New Schematic…", self.new_schematic)
+            menu.addAction("New Symbol…", self.new_symbol)
             menu.addAction("New Verilog…", self.new_verilog)
             menu.addAction("Import File…", self.import_file)
         menu.exec(self.tree.viewport().mapToGlobal(pos))
@@ -518,7 +646,6 @@ class MixSimWindow(QMainWindow):
         self.settings = QSettings("MixSim", "SchematicEditor")
         self._workspace_wins: dict[Path, WorkspaceWindow] = {}
         self._wf_wins: list[QMainWindow] = []
-        self._raw_win: RawToolsWindow | None = None
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -578,12 +705,9 @@ class MixSimWindow(QMainWindow):
         open_sel_btn.clicked.connect(self._open_selected_recent)
         wf_btn = QPushButton("Open Waveform File…")
         wf_btn.clicked.connect(self.open_waveform_analyzer)
-        adv_btn = QPushButton("Advanced: Netlist / HDL Tool")
-        adv_btn.clicked.connect(self.open_raw_tools)
         footer.addWidget(open_sel_btn)
         footer.addStretch(1)
         footer.addWidget(wf_btn)
-        footer.addWidget(adv_btn)
         layout.addLayout(footer)
 
         self.setCentralWidget(root)
@@ -622,7 +746,10 @@ class MixSimWindow(QMainWindow):
             ws = ws_or_path
         else:
             p = Path(ws_or_path)
-            ws = open_workspace(p) if (p / WORKSPACE_FILE).is_file() else init_workspace(p)
+            has_ws = (p / WORKSPACE_FILE_V2).is_file() or (p / WORKSPACE_FILE).is_file() or (
+                p.is_file() and p.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE)
+            )
+            ws = open_workspace(p) if has_ws else init_workspace(p)
         resolved = ws.root.resolve()
         self._add_recent_workspace(resolved)
         self._refresh_recents()
@@ -667,13 +794,13 @@ class MixSimWindow(QMainWindow):
             return
         p = Path(folder)
         try:
-            if (p / WORKSPACE_FILE).is_file():
+            if (p / WORKSPACE_FILE_V2).is_file() or (p / WORKSPACE_FILE).is_file():
                 ws = open_workspace(p)
             else:
                 ans = QMessageBox.question(
                     self,
                     "Initialize Workspace",
-                    f"No {WORKSPACE_FILE} found in:\n{p}\n\nInitialize this folder as a MixSim workspace?",
+                    f"No {WORKSPACE_FILE_V2} found in:\n{p}\n\nInitialize this folder as a MixSim workspace?",
                 )
                 if ans != QMessageBox.StandardButton.Yes:
                     return
@@ -708,12 +835,6 @@ class MixSimWindow(QMainWindow):
         self._wf_wins.append(win)
         win.show()
 
-    def open_raw_tools(self) -> None:
-        if self._raw_win is None:
-            self._raw_win = RawToolsWindow()
-        self._raw_win.show()
-        self._raw_win.raise_()
-
 
 if __name__ == "__main__":
     if sys.platform == "win32":
@@ -726,7 +847,7 @@ if __name__ == "__main__":
     win = MixSimWindow()
     if len(sys.argv) > 1:
         p = Path(sys.argv[1])
-        if p.is_dir() or p.name == WORKSPACE_FILE:
+        if p.is_dir() or p.name in (WORKSPACE_FILE_V2, WORKSPACE_FILE):
             win._launch_workspace(p)
         else:
             win.show()

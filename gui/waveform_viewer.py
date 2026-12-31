@@ -20,6 +20,7 @@ if str(_GUI_DIR) not in sys.path:
     sys.path.insert(0, str(_GUI_DIR))
 
 from workspace import set_window_app_id  # noqa: E402
+from preferences import MixSimPreferences, PreferencesDialog, load_preferences  # noqa: E402
 
 import numpy as np
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
@@ -52,6 +53,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -131,6 +133,12 @@ QMainWindow, QWidget, QDialog {
     color: #d9e1ec;
     font-family: "Segoe UI", "Arial", sans-serif;
     font-size: 12px;
+}
+QLabel {
+    background-color: transparent;
+}
+QWidget#transparentContainer {
+    background-color: transparent;
 }
 QDockWidget::title {
     background: #1d232d;
@@ -354,19 +362,34 @@ class WaveformData:
     plot_name: str = ""
     analog: list[AnalogTraceData] = field(default_factory=list)
     digital: list[DigitalTrackData] = field(default_factory=list)
+    aliases: dict[str, str] = field(default_factory=dict)
+    buses: dict[str, list[str]] = field(default_factory=dict)
+    user_labels: set[str] = field(default_factory=set)
+    analysis_mode: str = ""  # "", "tran", "ac", "dc", "op"
 
     @property
     def scale(self) -> Optional[AnalogTraceData]:
         for t in self.analog:
             if t.is_scale:
                 return t
-        return self.analog[0] if self.analog else None
+        return None
+
+    def _resolve_alias(self, name: str) -> str:
+        for raw, alias in self.aliases.items():
+            if alias == name:
+                return raw
+        return name
 
     def find_analog(self, name: str) -> Optional[AnalogTraceData]:
         low = name.lower()
         for t in self.analog:
             if t.name.lower() == low:
                 return t
+        resolved = self._resolve_alias(name).lower()
+        if resolved != low:
+            for t in self.analog:
+                if t.name.lower() == resolved:
+                    return t
         m = re.fullmatch(r"v\((.+)\)", low)
         if m:
             bare = m.group(1).strip()
@@ -379,6 +402,11 @@ class WaveformData:
         for d in self.digital:
             if d.name == name:
                 return d
+        resolved = self._resolve_alias(name)
+        if resolved != name:
+            for d in self.digital:
+                if d.name == resolved:
+                    return d
         return None
 
 
@@ -521,7 +549,103 @@ def load_mxsw(path: str | Path) -> WaveformData:
             )
         )
 
+    meta_path = Path(str(path) + ".meta.json")
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta.get("aliases"), dict):
+                wf.aliases = {str(k): str(v) for k, v in meta["aliases"].items()}
+            if isinstance(meta.get("buses"), dict):
+                wf.buses = {str(k): [str(b) for b in v] for k, v in meta["buses"].items() if isinstance(v, list)}
+            if isinstance(meta.get("user_labels"), list):
+                wf.user_labels = {str(lbl).strip().lower() for lbl in meta["user_labels"] if str(lbl).strip()}
+            if isinstance(meta.get("analysis_mode"), str):
+                wf.analysis_mode = meta["analysis_mode"].strip().lower()
+        except Exception:
+            pass
+
     return wf
+
+
+def detect_analysis_mode(wf: Optional[WaveformData]) -> str:
+    """Detect active simulation mode: 'tran', 'ac', 'dc', or 'op'."""
+    if wf is None:
+        return "tran"
+    if wf.analysis_mode in ("tran", "ac", "dc", "op"):
+        return wf.analysis_mode
+    pname = (wf.plot_name or "").lower()
+    if "operating point" in pname or pname.strip() == "op":
+        return "op"
+    if "ac " in pname or "ac analysis" in pname or pname.startswith("ac"):
+        return "ac"
+    if "dc transfer" in pname or "dc sweep" in pname:
+        return "dc"
+    sc = wf.scale
+    if sc is not None:
+        sname = sc.name.lower()
+        if "freq" in sname:
+            return "ac"
+        if "sweep" in sname:
+            return "dc"
+        if "time" in sname:
+            return "tran"
+        if len(sc.real) <= 1 and wf.analog:
+            return "op"
+    elif wf.analog:
+        max_len = max((len(t.real) for t in wf.analog), default=0)
+        if max_len <= 1:
+            return "op"
+    if any(t.is_complex for t in wf.analog):
+        return "ac"
+    return "tran"
+
+
+def x_unit_for_mode(wf: Optional[WaveformData], mode: str) -> str:
+    if mode == "ac":
+        return "Hz"
+    if mode == "dc":
+        if wf and wf.scale and wf.scale.name.lower().startswith("i-"):
+            return "A"
+        return "V"
+    if mode == "op":
+        return ""
+    return "s"
+
+
+_AUTO_NET_RE = re.compile(r"^(?:n\d+|net_?\d+|_\w+|\d+)$", re.IGNORECASE)
+
+
+def _strip_spice_wrapper(name: str) -> str:
+    s = name.strip()
+    low = s.lower()
+    if low.startswith(("v(", "i(")) and s.endswith(")"):
+        return s[2:-1].strip()
+    if low.endswith("#branch"):
+        return s
+    return s
+
+
+def _is_user_labeled_entry(entry: WaveEntry, wf: WaveformData) -> bool:
+    """Return True if an entry corresponds to a user-labeled net/signal."""
+    if not wf.user_labels:
+        # Fallback for standalone/older waveforms without explicit user_labels metadata.
+        if not wf.aliases:
+            return True
+        raw = entry.name.strip()
+        if raw.lower().endswith("#branch") or raw.startswith("@"):
+            return False
+        base = _strip_spice_wrapper(raw)
+        if _AUTO_NET_RE.match(base) or "." in base:
+            return False
+        return raw.lower() in {k.lower() for k in wf.aliases} or raw.lower() in {v.lower() for v in wf.aliases.values()}
+    candidates = {entry.name.strip().lower(), _strip_spice_wrapper(entry.name).lower()}
+    if entry.name in wf.aliases:
+        candidates.add(wf.aliases[entry.name].strip().lower())
+    for raw, alias in wf.aliases.items():
+        if alias.strip().lower() in candidates:
+            candidates.add(raw.strip().lower())
+            candidates.add(_strip_spice_wrapper(raw).lower())
+    return bool(candidates & wf.user_labels)
 
 
 # ---------------------------------------------------------------------------
@@ -1306,33 +1430,54 @@ def _build_default_entries(
             visible=d.visible,
         ))
 
-    # Group hierarchical signal names (e.g. u_div.clk, top/sub/sig) automatically.
-    root_entries: list[WaveEntry] = []
-    hier_groups: dict[str, WaveEntry] = {}
-
-    def _split_scope(name: str) -> Optional[str]:
-        clean = name.strip()
-        if clean.lower().startswith(("v(", "i(")) and clean.endswith(")"):
-            clean = clean[2:-1]
-        for sep in (".", "/"):
-            if sep in clean:
-                scope = clean.rsplit(sep, 1)[0].strip()
-                if scope:
-                    return scope
-        return None
-
+    # Separate user-labeled signals (shown first) from unlabeled/internal signals ('Others').
+    labeled_items: list[WaveEntry] = []
+    other_items: list[WaveEntry] = []
+    use_split = bool(wf.user_labels) or bool(wf.aliases)
     for entry in flat_items:
-        scope = _split_scope(entry.name)
-        if scope is None:
-            root_entries.append(entry)
-            continue
-        grp = hier_groups.get(scope)
-        if grp is None:
-            grp = WaveEntry(kind="group", name=scope, collapsed=False, visible=True)
-            hier_groups[scope] = grp
-            root_entries.append(grp)
-        grp.children.append(entry)
+        if not use_split or _is_user_labeled_entry(entry, wf):
+            labeled_items.append(entry)
+        else:
+            other_items.append(entry)
 
+    def _group_hier(items: list[WaveEntry]) -> list[WaveEntry]:
+        out: list[WaveEntry] = []
+        hier_groups: dict[str, WaveEntry] = {}
+
+        def _split_scope(name: str) -> Optional[str]:
+            clean = name.strip()
+            if clean.lower().startswith(("v(", "i(")) and clean.endswith(")"):
+                clean = clean[2:-1]
+            for sep in (".", "/"):
+                if sep in clean:
+                    scope = clean.rsplit(sep, 1)[0].strip()
+                    if scope:
+                        return scope
+            return None
+
+        for entry in items:
+            scope = _split_scope(entry.name)
+            if scope is None:
+                out.append(entry)
+                continue
+            grp = hier_groups.get(scope)
+            if grp is None:
+                grp = WaveEntry(kind="group", name=scope, collapsed=False, visible=True)
+                hier_groups[scope] = grp
+                out.append(grp)
+            grp.children.append(entry)
+        return out
+
+    root_entries = _group_hier(labeled_items)
+    if other_items:
+        others_grp = WaveEntry(
+            kind="group",
+            name="Others",
+            collapsed=bool(labeled_items),
+            visible=True,
+            children=_group_hier(other_items),
+        )
+        root_entries.append(others_grp)
     return root_entries
 
 
@@ -1373,9 +1518,9 @@ class SignalTreeWidget(QTreeWidget):
 # ---------------------------------------------------------------------------
 
 class WaveformCanvas(_PlotBase):
-    """Stacked Analog + Digital waveform canvas with moving grid, box zoom, markers, and snapping."""
+    """Stacked Analog + Digital waveform canvas with moving grid, box zoom, and interactive point/line markers."""
 
-    cursors_changed = pyqtSignal(float, float)
+    markers_changed = pyqtSignal()
     view_changed = pyqtSignal()
     hover_changed = pyqtSignal(str)
     highlight_changed = pyqtSignal(object)
@@ -1384,29 +1529,37 @@ class WaveformCanvas(_PlotBase):
         super().__init__(parent)
         self.setMinimumSize(480, 320)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.wf: Optional[WaveformData] = None
         self.entries: list[WaveEntry] = []
         self._entries_wf: Optional[WaveformData] = None
+        self.prefs: MixSimPreferences = load_preferences()
 
         self.x_min = 0.0
         self.x_max = 1.0
         self.y_min = -1.0
         self.y_max = 1.0
-        self.cursor_a = 0.25
-        self.cursor_b = 0.75
-        self.show_cursors = True
-        self.snap_cursors = True
-        self.bus_radix = "hex"
+        self.analysis_mode = "tran"
+        self.snap_markers = self.prefs.snap_to_edges
+        self.show_marker_labels = self.prefs.show_marker_labels
+        self.bus_radix = self.prefs.default_bus_radix
         self.group_buses = True
         self.log_x = False
-        self.ac_mode = "mag_db"  # "mag_db", "phase", or "real"
+        self.ac_mode = self.prefs.default_ac_mode  # "mag_db", "phase", or "real"
         self.x_unit = "s"
-        self.drag_mode = "box_zoom"  # "box_zoom" or "pan"
-        self.markers: dict[str, tuple[float, str]] = {}
+        self.drag_mode = "box_zoom"  # "box_zoom" | "pan" | "point_marker" | "h_line" | "v_line"
+
+        # New interactive markers placed/dragged directly with the mouse.
+        self.point_markers: list[dict] = []  # {id, label, trace, x, y, color, note}
+        self.line_markers: list[dict] = []   # {id, orientation: 'v'|'h', value, label, color, note}
+        self.selected_marker_id: Optional[str] = None
+        self._next_pt_idx = 1
+        self._next_v_idx = 1
+        self._next_h_idx = 1
 
         self._zoom_undo: list[tuple[float, float, float, float]] = []
         self._zoom_redo: list[tuple[float, float, float, float]] = []
-        self._dragging: Optional[str] = None  # "pan", "box_zoom", "a", "b"
+        self._dragging: Optional[str] = None  # "pan" | "box_zoom" | "pt:<id>" | "ln:<id>"
         self._last_pos = QPointF()
         self._box_start = QPointF()
         self._box_end = QPointF()
@@ -1450,8 +1603,9 @@ class WaveformCanvas(_PlotBase):
         if self._entries_wf is not wf:
             self.entries = _build_default_entries(wf, self.group_buses, default_radix=self.bus_radix)
             self._entries_wf = wf
-        is_freq = bool(wf.scale and "freq" in wf.scale.name.lower())
-        self.x_unit = "Hz" if is_freq else "s"
+        self.analysis_mode = detect_analysis_mode(wf)
+        self.x_unit = x_unit_for_mode(wf, self.analysis_mode)
+        is_freq = self.analysis_mode == "ac"
         if not keep_view:
             self.log_x = is_freq
             self._zoom_undo.clear()
@@ -1459,7 +1613,122 @@ class WaveformCanvas(_PlotBase):
             self.fit_all(record_history=False)
         else:
             self.update()
-            self.cursors_changed.emit(self.cursor_a, self.cursor_b)
+            self.markers_changed.emit()
+
+    def _y_unit(self) -> str:
+        if self.analysis_mode == "ac":
+            return "dB" if self.ac_mode == "mag_db" else ("°" if self.ac_mode == "phase" else "")
+        return ""
+
+    def _px_to_y(self, py: float, rect: QRectF) -> float:
+        return self.y_min + (rect.bottom() - py) / max(1.0, rect.height()) * (self.y_max - self.y_min)
+
+    def _snap_point_to_trace(self, x: float, py: float, a_rect: QRectF) -> tuple[Optional[str], float, float]:
+        """Return (trace_name_or_None, snapped_x, snapped_y) snapping to closest visible analog trace."""
+        if not self.wf or not self.wf.scale or len(self.wf.scale.real) == 0:
+            return None, x, self._px_to_y(py, a_rect)
+        sx = self.wf.scale.real
+        x_clamped = max(float(sx[0]), min(float(sx[-1]), x))
+        best_name: Optional[str] = None
+        best_y = self._px_to_y(py, a_rect)
+        best_dist = 24.0  # px snap tolerance
+        for _entry, tr in self._visible_analog_entries():
+            if len(tr.real) != len(sx):
+                continue
+            ys = self._trace_y(tr)
+            vy = float(np.interp(x_clamped, sx, ys))
+            vpy = self._y_to_px(vy, a_rect)
+            d = abs(vpy - py)
+            if d < best_dist:
+                best_dist = d
+                best_name = tr.name
+                best_y = vy
+        return best_name, (x_clamped if best_name else x), best_y
+
+    def add_point_marker(self, x: float, y: float, trace: Optional[str] = None, note: str = "") -> dict:
+        mid = f"pt_{self._next_pt_idx}"
+        label = f"P{self._next_pt_idx}"
+        self._next_pt_idx += 1
+        color = MARKER_COLOR.name()
+        if trace and self.wf:
+            tr = self.wf.find_analog(trace)
+            if tr is not None:
+                color = tr.color.name()
+        m = {"id": mid, "label": label, "trace": trace or "", "x": float(x), "y": float(y), "color": color, "note": note}
+        self.point_markers.append(m)
+        self.selected_marker_id = mid
+        self.markers_changed.emit()
+        self.update()
+        return m
+
+    def add_line_marker(self, orientation: str, value: float, note: str = "") -> dict:
+        if orientation == "h":
+            mid = f"h_{self._next_h_idx}"
+            label = f"H{self._next_h_idx}"
+            self._next_h_idx += 1
+            color = CURSOR_B_COLOR.name()
+        else:
+            orientation = "v"
+            mid = f"v_{self._next_v_idx}"
+            label = f"V{self._next_v_idx}"
+            self._next_v_idx += 1
+            color = CURSOR_A_COLOR.name()
+        m = {"id": mid, "orientation": orientation, "value": float(value), "label": label, "color": color, "note": note}
+        self.line_markers.append(m)
+        self.selected_marker_id = mid
+        self.markers_changed.emit()
+        self.update()
+        return m
+
+    def find_marker(self, marker_id: Optional[str]) -> tuple[Optional[str], Optional[dict]]:
+        if not marker_id:
+            return None, None
+        for m in self.point_markers:
+            if m["id"] == marker_id:
+                return "point", m
+        for m in self.line_markers:
+            if m["id"] == marker_id:
+                return "line", m
+        return None, None
+
+    def delete_marker(self, marker_id: str) -> bool:
+        before = len(self.point_markers) + len(self.line_markers)
+        self.point_markers = [m for m in self.point_markers if m["id"] != marker_id]
+        self.line_markers = [m for m in self.line_markers if m["id"] != marker_id]
+        changed = (len(self.point_markers) + len(self.line_markers)) != before
+        if changed:
+            if self.selected_marker_id == marker_id:
+                self.selected_marker_id = None
+            self.markers_changed.emit()
+            self.update()
+        return changed
+
+    def clear_markers(self) -> None:
+        self.point_markers.clear()
+        self.line_markers.clear()
+        self.selected_marker_id = None
+        self.markers_changed.emit()
+        self.update()
+
+    def _hit_marker(self, pos: QPointF, a_rect: QRectF, d_rect: QRectF) -> Optional[str]:
+        bottom = d_rect.bottom() if d_rect.height() > 0 else a_rect.bottom()
+        # Check point markers first (higher precision targets).
+        for m in reversed(self.point_markers):
+            px = self._x_to_px(m["x"], a_rect)
+            py = self._y_to_px(m["y"], a_rect)
+            if math.hypot(pos.x() - px, pos.y() - py) <= 10.0:
+                return m["id"]
+        # Check line markers.
+        for m in reversed(self.line_markers):
+            if m["orientation"] == "v":
+                px = self._x_to_px(m["value"], a_rect)
+                if a_rect.top() - 18 <= pos.y() <= bottom and abs(pos.x() - px) <= 6.0:
+                    return m["id"]
+            else:
+                py = self._y_to_px(m["value"], a_rect)
+                if a_rect.left() <= pos.x() <= a_rect.right() + 60 and abs(pos.y() - py) <= 6.0:
+                    return m["id"]
+        return None
 
     def _view_state(self) -> tuple[float, float, float, float]:
         return (self.x_min, self.x_max, self.y_min, self.y_max)
@@ -1541,12 +1810,8 @@ class WaveformCanvas(_PlotBase):
         self.x_max = float(sx[-1])
         if self.x_max <= self.x_min:
             self.x_max = self.x_min * 10.0 if self.log_x else self.x_min + 1.0
-        if not record_history:
-            t0, t1 = self._tx(self.x_min), self._tx(self.x_max)
-            self.cursor_a = self._inv_tx(t0 + 0.25 * (t1 - t0))
-            self.cursor_b = self._inv_tx(t0 + 0.75 * (t1 - t0))
         self._fit_y()
-        self.cursors_changed.emit(self.cursor_a, self.cursor_b)
+        self.markers_changed.emit()
         self.view_changed.emit()
         self.update()
 
@@ -1806,9 +2071,6 @@ class WaveformCanvas(_PlotBase):
 
             self._draw_markers(p, a_rect, d_rect)
 
-            if self.show_cursors:
-                self._draw_cursors(p, a_rect, d_rect)
-
         if self._dragging == "box_zoom":
             x0 = max(a_rect.left(), min(a_rect.right(), min(self._box_start.x(), self._box_end.x())))
             x1 = max(a_rect.left(), min(a_rect.right(), max(self._box_start.x(), self._box_end.x())))
@@ -1824,6 +2086,7 @@ class WaveformCanvas(_PlotBase):
                 p.drawText(box.adjusted(0, 4, 0, 0), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter, f"Δ {format_eng(dt, self.x_unit)}")
 
         p.setPen(QPen(AXIS_COLOR, 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(a_rect)
         if d_rect.height() > 0:
             p.drawRect(d_rect)
@@ -2211,40 +2474,137 @@ class WaveformCanvas(_PlotBase):
         p.restore()
 
     def _draw_markers(self, p: QPainter, a_rect: QRectF, d_rect: QRectF) -> None:
-        if not self.markers:
+        if not self.point_markers and not self.line_markers:
             return
+        p.save()
         bottom = d_rect.bottom() if d_rect.height() > 0 else a_rect.bottom()
         p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-        for letter in sorted(self.markers):
-            t, note = self.markers[letter]
-            px = self._x_to_px(t, a_rect)
-            if not (a_rect.left() <= px <= a_rect.right()):
-                continue
-            p.setPen(QPen(MARKER_COLOR, 1.1, Qt.PenStyle.DashDotLine))
-            p.drawLine(QPointF(px, a_rect.top()), QPointF(px, bottom))
-            badge_w = 16.0 if not note else min(80.0, 20.0 + len(note) * 6.0)
-            tag_rect = QRectF(px - 8.0, a_rect.top() + 2, badge_w, 14)
-            p.fillRect(tag_rect, MARKER_COLOR)
-            p.setPen(QColor("#111111"))
-            tag = letter if not note else f"{letter}:{note[:10]}"
-            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+        y_unit = self._y_unit()
 
-    def _draw_cursors(self, p: QPainter, a_rect: QRectF, d_rect: QRectF) -> None:
-        bottom = d_rect.bottom() if d_rect.height() > 0 else a_rect.bottom()
-        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-        for label, val, col in (("A", self.cursor_a, CURSOR_A_COLOR), ("B", self.cursor_b, CURSOR_B_COLOR)):
-            px = self._x_to_px(val, a_rect)
-            if a_rect.left() <= px <= a_rect.right():
-                p.setPen(QPen(col, 1.2, Qt.PenStyle.DashLine))
+        # 1. Line markers (vertical X lines and horizontal Y lines)
+        for m in self.line_markers:
+            col = QColor(m.get("color") or MARKER_COLOR.name())
+            is_sel = m["id"] == self.selected_marker_id
+            pen_w = 2.0 if is_sel else 1.2
+            p.setPen(QPen(col, pen_w, Qt.PenStyle.DashLine))
+            note = str(m.get("note", "")).strip()
+            lbl = m["label"] if not note else f"{m['label']}: {note[:12]}"
+            if m["orientation"] == "v":
+                px = self._x_to_px(m["value"], a_rect)
+                if not (a_rect.left() - 1 <= px <= a_rect.right() + 1):
+                    continue
                 p.drawLine(QPointF(px, a_rect.top()), QPointF(px, bottom))
-                p.fillRect(QRectF(px - 8, a_rect.top() - 18, 16, 16), col)
-                p.setPen(QColor("#111111"))
-                p.drawText(QRectF(px - 8, a_rect.top() - 18, 16, 16), Qt.AlignmentFlag.AlignCenter, label)
+                if self.show_marker_labels:
+                    txt = f"{lbl}  {format_eng(m['value'], self.x_unit)}"
+                    bw = max(36.0, len(txt) * 6.2 + 8.0)
+                    tr = QRectF(max(a_rect.left(), min(a_rect.right() - bw, px - bw * 0.5)), a_rect.top() - 18, bw, 16)
+                    p.fillRect(tr, col)
+                    p.setPen(QColor("#111111"))
+                    p.drawText(tr, Qt.AlignmentFlag.AlignCenter, txt)
+            else:
+                py = self._y_to_px(m["value"], a_rect)
+                if not (a_rect.top() - 1 <= py <= a_rect.bottom() + 1):
+                    continue
+                p.drawLine(QPointF(a_rect.left(), py), QPointF(a_rect.right(), py))
+                if self.show_marker_labels:
+                    txt = f"{lbl}  {format_eng(m['value'], y_unit)}"
+                    bw = max(36.0, len(txt) * 6.2 + 8.0)
+                    tr = QRectF(a_rect.right() - bw - 4, max(a_rect.top() + 2, min(a_rect.bottom() - 18, py - 8)), bw, 16)
+                    p.fillRect(tr, col)
+                    p.setPen(QColor("#111111"))
+                    p.drawText(tr, Qt.AlignmentFlag.AlignCenter, txt)
+
+        # 2. Point markers (dot/diamond + callout box on curve or grid)
+        for m in self.point_markers:
+            px = self._x_to_px(m["x"], a_rect)
+            py = self._y_to_px(m["y"], a_rect)
+            if not (a_rect.left() - 2 <= px <= a_rect.right() + 2 and a_rect.top() - 2 <= py <= a_rect.bottom() + 2):
+                continue
+            col = QColor(m.get("color") or MARKER_COLOR.name())
+            is_sel = m["id"] == self.selected_marker_id
+            r = 5.5 if is_sel else 4.2
+            p.setPen(QPen(QColor("#111111") if not is_sel else QColor("#ffffff"), 1.3))
+            p.setBrush(col)
+            p.drawEllipse(QPointF(px, py), r, r)
+            if self.show_marker_labels:
+                note = str(m.get("note", "")).strip()
+                head = m["label"] if not note else f"{m['label']}: {note[:10]}"
+                txt = f"{head} ({format_eng(m['x'], self.x_unit)}, {format_eng(m['y'], y_unit)})"
+                bw = len(txt) * 6.1 + 10.0
+                bx = px + 8.0 if (px + 8.0 + bw <= a_rect.right()) else max(a_rect.left() + 2, px - bw - 8.0)
+                by = py - 20.0 if (py - 20.0 >= a_rect.top() + 2) else min(a_rect.bottom() - 18, py + 8.0)
+                br = QRectF(bx, by, bw, 16.0)
+                p.setPen(QPen(col, 1.0))
+                p.setBrush(QColor(15, 21, 30, 228))
+                p.drawRoundedRect(br, 3.0, 3.0)
+                p.setPen(QColor("#eef4fb"))
+                p.drawText(br, Qt.AlignmentFlag.AlignCenter, txt)
+        p.restore()
+
+    def _edit_marker_dialog(self, marker_id: str) -> None:
+        kind, m = self.find_marker(marker_id)
+        if m is None:
+            return
+        if kind == "line":
+            prompt = f"Label for {m['label']} (value={format_eng(m['value'], self.x_unit if m['orientation'] == 'v' else self._y_unit())}):"
+        else:
+            prompt = f"Label for {m['label']}:"
+        note, ok = QInputDialog.getText(self, f"Edit Marker {m['label']}", prompt, text=str(m.get("note", "")))
+        if ok:
+            m["note"] = note.strip()
+            self.markers_changed.emit()
+            self.update()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.selected_marker_id:
+            self.delete_marker(self.selected_marker_id)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        a_rect, d_rect = self._layout_rects()
+        hit = self._hit_marker(event.position(), a_rect, d_rect)
+        if hit is not None:
+            self._edit_marker_dialog(hit)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        a_rect, _ = self._layout_rects()
+        a_rect, d_rect = self._layout_rects()
         pos = event.position()
         self._last_pos = pos
+        if event.button() == Qt.MouseButton.RightButton:
+            hit = self._hit_marker(pos, a_rect, d_rect)
+            if hit is not None:
+                self.selected_marker_id = hit
+                self.markers_changed.emit()
+                self.update()
+                menu = QMenu(self)
+                menu.addAction("Edit Label…", lambda: self._edit_marker_dialog(hit))
+                kind, m = self.find_marker(hit)
+                if kind == "line" and m is not None:
+                    def _set_val(mk=m) -> None:
+                        val_str, ok = QInputDialog.getText(self, f"Set {mk['label']} Value", "Value:", text=f"{mk['value']:g}")
+                        if ok:
+                            try:
+                                mk["value"] = float(val_str.strip())
+                                self.markers_changed.emit()
+                                self.update()
+                            except ValueError:
+                                pass
+                    menu.addAction("Set Exact Value…", _set_val)
+                menu.addAction("Delete Marker", lambda: self.delete_marker(hit))
+                menu.addSeparator()
+                menu.addAction("Clear All Markers", self.clear_markers)
+                menu.exec(event.globalPosition().toPoint())
+                event.accept()
+                return
+            self._push_zoom_state()
+            self._dragging = "pan"
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
             for chip_rect, entry in self._legend_hits:
                 if chip_rect.contains(pos):
@@ -2252,27 +2612,53 @@ class WaveformCanvas(_PlotBase):
                     self.set_highlighted_entry(next_hl, emit=True)
                     event.accept()
                     return
-        if self.show_cursors and event.button() == Qt.MouseButton.LeftButton:
-            px_a = self._x_to_px(self.cursor_a, a_rect)
-            px_b = self._x_to_px(self.cursor_b, a_rect)
-            if abs(pos.x() - px_a) < 8:
-                self._dragging = "a"
+            # Grab & drag existing marker regardless of active tool
+            hit = self._hit_marker(pos, a_rect, d_rect)
+            if hit is not None:
+                self.selected_marker_id = hit
+                kind, _m = self.find_marker(hit)
+                self._dragging = f"{'pt' if kind == 'point' else 'ln'}:{hit}"
+                self.markers_changed.emit()
+                self.update()
+                event.accept()
                 return
-            if abs(pos.x() - px_b) < 8:
-                self._dragging = "b"
-                return
-        if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
-            self._push_zoom_state()
-            self._dragging = "pan"
-            return
-        if event.button() == Qt.MouseButton.LeftButton:
+            # Placement modes
+            inside_x = a_rect.left() <= pos.x() <= a_rect.right()
+            bottom = d_rect.bottom() if d_rect.height() > 0 else a_rect.bottom()
+            if self.wf and self.wf.scale is not None and inside_x and a_rect.top() <= pos.y() <= bottom:
+                if self.drag_mode == "point_marker" and pos.y() <= a_rect.bottom():
+                    xv = self._px_to_x(pos.x(), a_rect)
+                    if self.snap_markers and not bool(event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                        xv = snap_time_to_edge(xv, self._visible_digital_tracks(), self.x_min, self.x_max, a_rect.width(), self.log_x)
+                    tname, sx, sy = self._snap_point_to_trace(xv, pos.y(), a_rect)
+                    self.add_point_marker(sx, sy, trace=tname)
+                    event.accept()
+                    return
+                if self.drag_mode == "v_line":
+                    xv = self._px_to_x(pos.x(), a_rect)
+                    if self.snap_markers and not bool(event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                        xv = snap_time_to_edge(xv, self._visible_digital_tracks(), self.x_min, self.x_max, a_rect.width(), self.log_x)
+                    self.add_line_marker("v", xv)
+                    event.accept()
+                    return
+                if self.drag_mode == "h_line" and pos.y() <= a_rect.bottom():
+                    self.add_line_marker("h", self._px_to_y(pos.y(), a_rect))
+                    event.accept()
+                    return
             if self.drag_mode == "pan" or bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self._push_zoom_state()
                 self._dragging = "pan"
             else:
+                self.selected_marker_id = None
                 self._dragging = "box_zoom"
                 self._box_start = pos
                 self._box_end = pos
+            return
+
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._push_zoom_state()
+            self._dragging = "pan"
+            return
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         self.unsetCursor()
@@ -2285,6 +2671,10 @@ class WaveformCanvas(_PlotBase):
         if not self._dragging:
             if any(chip_rect.contains(pos) for chip_rect, _entry in self._legend_hits):
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif self._hit_marker(pos, a_rect, d_rect) is not None:
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            elif self.drag_mode in ("point_marker", "v_line", "h_line"):
+                self.setCursor(Qt.CursorShape.CrossCursor)
             else:
                 self.unsetCursor()
             if self.wf and self.wf.scale is not None:
@@ -2293,28 +2683,44 @@ class WaveformCanvas(_PlotBase):
                 if inside_x and a_rect.top() <= pos.y() <= bottom:
                     xv = self._px_to_x(pos.x(), a_rect)
                     if pos.y() <= a_rect.bottom():
-                        yv = self.y_min + (a_rect.bottom() - pos.y()) / max(1.0, a_rect.height()) * (self.y_max - self.y_min)
-                        y_unit = ""
-                        if any(t.visible and t.is_complex for t in self.wf.analog):
-                            y_unit = "dB" if self.ac_mode == "mag_db" else ("°" if self.ac_mode == "phase" else "")
-                        self.hover_changed.emit(f"X: {format_eng(xv, self.x_unit)}   Y: {format_eng(yv, y_unit)}")
+                        yv = self._px_to_y(pos.y(), a_rect)
+                        self.hover_changed.emit(f"X: {format_eng(xv, self.x_unit)}   Y: {format_eng(yv, self._y_unit())}")
                     else:
                         self.hover_changed.emit(f"X: {format_eng(xv, self.x_unit)}")
                 else:
                     self.hover_changed.emit("")
             return
-        if self._dragging in ("a", "b"):
-            t = max(self.x_min, min(self.x_max, self._px_to_x(pos.x(), a_rect)))
-            if self.snap_cursors and not bool(event.modifiers() & Qt.KeyboardModifier.AltModifier):
-                t = snap_time_to_edge(
-                    t, self._visible_digital_tracks(), self.x_min, self.x_max, a_rect.width(), self.log_x
-                )
-            if self._dragging == "a":
-                self.cursor_a = t
-            else:
-                self.cursor_b = t
-            self.cursors_changed.emit(self.cursor_a, self.cursor_b)
-            self.update()
+        if self._dragging.startswith("pt:"):
+            mid = self._dragging[3:]
+            _, m = self.find_marker(mid)
+            if m is not None:
+                xv = max(self.x_min, min(self.x_max, self._px_to_x(pos.x(), a_rect)))
+                if m.get("trace") and self.wf and self.wf.scale is not None:
+                    tr = self.wf.find_analog(m["trace"])
+                    if tr is not None and len(tr.real) == len(self.wf.scale.real):
+                        sx = self.wf.scale.real
+                        xc = max(float(sx[0]), min(float(sx[-1]), xv))
+                        m["x"] = xc
+                        m["y"] = float(np.interp(xc, sx, self._trace_y(tr)))
+                    else:
+                        m["x"], m["y"] = xv, self._px_to_y(pos.y(), a_rect)
+                else:
+                    m["x"], m["y"] = xv, self._px_to_y(pos.y(), a_rect)
+                self.markers_changed.emit()
+                self.update()
+        elif self._dragging.startswith("ln:"):
+            mid = self._dragging[3:]
+            _, m = self.find_marker(mid)
+            if m is not None:
+                if m["orientation"] == "v":
+                    xv = max(self.x_min, min(self.x_max, self._px_to_x(pos.x(), a_rect)))
+                    if self.snap_markers and not bool(event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                        xv = snap_time_to_edge(xv, self._visible_digital_tracks(), self.x_min, self.x_max, a_rect.width(), self.log_x)
+                    m["value"] = xv
+                else:
+                    m["value"] = self._px_to_y(pos.y(), a_rect)
+                self.markers_changed.emit()
+                self.update()
         elif self._dragging == "box_zoom":
             self._box_end = pos
             self.update()
@@ -2565,8 +2971,43 @@ class WaveformAnalyzerWindow(QMainWindow):
         wave_grid.setColumnStretch(0, 1)
 
         self.spectrum = SpectrumCanvas()
-        self.tabs.addTab(wave_tab, "Time / AC Traces")
+
+        # Dedicated DC Operating Point table tab (shown automatically when mode == 'op').
+        self.op_tab = QWidget()
+        op_lay = QVBoxLayout(self.op_tab)
+        op_lay.setContentsMargins(8, 8, 8, 8)
+        op_top = QHBoxLayout()
+        self.op_title_lbl = QLabel("DC Operating Point")
+        self.op_title_lbl.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        self.op_title_lbl.setStyleSheet("color: #4cc9f0;")
+        self.op_filter_edit = QLineEdit()
+        self.op_filter_edit.setPlaceholderText("Filter nodes / currents…")
+        self.op_filter_edit.setClearButtonEnabled(True)
+        self.op_filter_edit.textChanged.connect(self._filter_op_table)
+        op_copy_btn = QPushButton("Copy CSV")
+        op_copy_btn.clicked.connect(self._copy_op_csv)
+        op_top.addWidget(self.op_title_lbl)
+        op_top.addStretch(1)
+        op_top.addWidget(self.op_filter_edit)
+        op_top.addWidget(op_copy_btn)
+        op_lay.addLayout(op_top)
+
+        self.op_table = QTableWidget(0, 4)
+        self.op_table.setHorizontalHeaderLabels(["Signal", "Type", "Value", "Unit"])
+        self.op_table.verticalHeader().setVisible(False)
+        self.op_table.setSortingEnabled(True)
+        self.op_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.op_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.op_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.op_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.op_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        op_lay.addWidget(self.op_table, stretch=1)
+
+        self.wave_tab = wave_tab
+        self.tabs.addTab(wave_tab, "Waveforms")
         self.tabs.addTab(self.spectrum, "FFT Spectrum")
+        self.tabs.addTab(self.op_tab, "DC Operating Point")
+        self.tabs.setTabVisible(2, False)
         self.setCentralWidget(self.tabs)
 
         open_act = QAction("Open Waveform (.bin)...", self)
@@ -2584,6 +3025,10 @@ class WaveformAnalyzerWindow(QMainWindow):
         reset_view_act = QAction("Reset Signal Layout", self)
         reset_view_act.triggered.connect(self._reset_layout)
 
+        prefs_act = QAction("Preferences...", self)
+        prefs_act.setShortcut("Ctrl+,")
+        prefs_act.triggered.connect(self._open_preferences)
+
         open_tb_act = QAction("Open", self)
         open_tb_act.setToolTip("Open Waveform file (.bin / .mxsw) (Ctrl+O)")
         open_tb_act.triggered.connect(self._open_dialog)
@@ -2595,7 +3040,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         session_menu.addAction(reset_view_act)
         session_btn = QToolButton()
         session_btn.setText("View Session ▾")
-        session_btn.setToolTip("Save, load, or reset the current signal layout, cursors, and markers")
+        session_btn.setToolTip("Save, load, or reset the current signal layout and markers")
         session_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         session_btn.setMenu(session_menu)
 
@@ -2603,6 +3048,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         fit_act.setToolTip("Fit entire waveform to view (F / Ctrl+0)")
         fit_act.setShortcuts([QKeySequence("F"), QKeySequence("Ctrl+0")])
         fit_act.triggered.connect(lambda: self.canvas.fit_all(record_history=True))
+        self.fit_act = fit_act
 
         self.zoom_undo_act = QAction("↶", self)
         self.zoom_undo_act.setToolTip("Undo last zoom/pan (Ctrl+Shift+Z / Alt+Left / [)")
@@ -2624,19 +3070,29 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.pan_act.setCheckable(True)
         self.pan_act.setToolTip("Mouse drag mode: drag to pan horizontally and vertically")
         self.pan_act.triggered.connect(lambda: setattr(self.canvas, "drag_mode", "pan"))
-        mode_group.addAction(self.box_zoom_act)
-        mode_group.addAction(self.pan_act)
 
-        cur_act = QAction("Cursors", self)
-        cur_act.setCheckable(True)
-        cur_act.setChecked(True)
-        cur_act.setToolTip("Toggle measurement Cursors A and B")
-        cur_act.triggered.connect(self._toggle_cursors)
+        self.pt_marker_act = QAction("Point Marker", self)
+        self.pt_marker_act.setCheckable(True)
+        self.pt_marker_act.setToolTip("Click on the waveform grid or a curve to drop a point marker")
+        self.pt_marker_act.triggered.connect(lambda: setattr(self.canvas, "drag_mode", "point_marker"))
+
+        self.vline_act = QAction("V-Line", self)
+        self.vline_act.setCheckable(True)
+        self.vline_act.setToolTip("Click on the waveform grid to drop a vertical line marker")
+        self.vline_act.triggered.connect(lambda: setattr(self.canvas, "drag_mode", "v_line"))
+
+        self.hline_act = QAction("H-Line", self)
+        self.hline_act.setCheckable(True)
+        self.hline_act.setToolTip("Click on the waveform grid to drop a horizontal line marker")
+        self.hline_act.triggered.connect(lambda: setattr(self.canvas, "drag_mode", "h_line"))
+
+        for act in (self.box_zoom_act, self.pan_act, self.pt_marker_act, self.vline_act, self.hline_act):
+            mode_group.addAction(act)
 
         self.snap_act = QAction("Snap Edges", self)
         self.snap_act.setCheckable(True)
-        self.snap_act.setChecked(True)
-        self.snap_act.setToolTip("Snap Cursor A/B to nearby digital transitions while dragging (hold Alt to bypass)")
+        self.snap_act.setChecked(load_preferences().snap_to_edges)
+        self.snap_act.setToolTip("Snap markers to nearby digital transitions while placing/dragging (hold Alt to bypass)")
         self.snap_act.triggered.connect(self._toggle_snap)
 
         self.log_x_act = QAction("Log X", self)
@@ -2645,10 +3101,10 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.log_x_act.setToolTip("Toggle logarithmic horizontal axis")
         self.log_x_act.triggered.connect(self._toggle_log_x)
 
-        add_marker_act = QAction("+ Marker", self)
-        add_marker_act.setToolTip("Drop named marker A–Z at Cursor A (M)")
-        add_marker_act.setShortcut("M")
-        add_marker_act.triggered.connect(self._add_marker_at_cursor_a)
+        clear_markers_act = QAction("Clear Markers", self)
+        clear_markers_act.setToolTip("Remove all point and line markers")
+        clear_markers_act.triggered.connect(self.canvas.clear_markers)
+        self.clear_markers_act = clear_markers_act
 
         fmenu = self.menuBar().addMenu("&File")
         fmenu.addAction(open_act)
@@ -2656,13 +3112,15 @@ class WaveformAnalyzerWindow(QMainWindow):
         fmenu.addAction(save_sess_act)
         fmenu.addAction(load_sess_act)
         fmenu.addAction(reset_view_act)
+        fmenu.addSeparator()
+        fmenu.addAction(prefs_act)
 
         vmenu = self.menuBar().addMenu("&View")
-        vmenu.addActions([self.box_zoom_act, self.pan_act])
+        vmenu.addActions([self.box_zoom_act, self.pan_act, self.pt_marker_act, self.vline_act, self.hline_act])
         vmenu.addSeparator()
         vmenu.addActions([fit_act, self.zoom_undo_act, self.zoom_redo_act])
         vmenu.addSeparator()
-        vmenu.addActions([cur_act, self.snap_act, self.log_x_act, add_marker_act])
+        vmenu.addActions([self.snap_act, self.log_x_act, clear_markers_act])
 
         self.window_menu = self.menuBar().addMenu("&Window")
 
@@ -2673,31 +3131,38 @@ class WaveformAnalyzerWindow(QMainWindow):
         tb.addSeparator()
         tb.addActions([self.box_zoom_act, self.pan_act])
         tb.addSeparator()
+        tb.addActions([self.pt_marker_act, self.vline_act, self.hline_act, clear_markers_act])
+        tb.addSeparator()
         tb.addActions([fit_act, self.zoom_undo_act, self.zoom_redo_act])
         tb.addSeparator()
-        tb.addActions([cur_act, self.snap_act, self.log_x_act])
+        tb.addActions([self.snap_act, self.log_x_act])
         tb.addSeparator()
-        tb.addAction(add_marker_act)
-        tb.addSeparator()
-        tb.addWidget(QLabel("Bus Format:"))
+        self.bus_tb_lbl = QLabel("Bus Format:")
+        self.bus_tb_act_lbl = tb.addWidget(self.bus_tb_lbl)
         self.radix_combo = QComboBox()
         self.radix_combo.setMinimumWidth(84)
         self.radix_combo.addItems(["hex", "dec", "signed", "bin", "ascii", "analog_step", "analog_linear"])
         self.radix_combo.setToolTip("Set format for selected bus(es), or all buses when none is selected")
         self.radix_combo.currentTextChanged.connect(self._set_bus_radix)
-        tb.addWidget(self.radix_combo)
-        tb.addWidget(QLabel("AC Plot:"))
+        self.bus_tb_act_cb = tb.addWidget(self.radix_combo)
+        self.ac_tb_lbl = QLabel("AC Plot:")
+        self.ac_tb_act_lbl = tb.addWidget(self.ac_tb_lbl)
         self.ac_combo = QComboBox()
         self.ac_combo.setMinimumWidth(120)
         for label, key in (("Magnitude (dB)", "mag_db"), ("Phase (°)", "phase"), ("Real", "real")):
             self.ac_combo.addItem(label, key)
         self.ac_combo.setToolTip("Display mode for complex AC frequency-sweep results")
         self.ac_combo.currentIndexChanged.connect(self._on_ac_combo_changed)
-        tb.addWidget(self.ac_combo)
+        self.ac_tb_act_cb = tb.addWidget(self.ac_combo)
+        # Hide mode-specific toolbar controls until matching data is loaded.
+        self.bus_tb_act_lbl.setVisible(False)
+        self.bus_tb_act_cb.setVisible(False)
+        self.ac_tb_act_lbl.setVisible(False)
+        self.ac_tb_act_cb.setVisible(False)
         self.addToolBar(tb)
 
         # Wire canvas signals now that toolbar actions exist
-        self.canvas.cursors_changed.connect(self._update_cursor_table)
+        self.canvas.markers_changed.connect(self._on_markers_changed)
         self.canvas.view_changed.connect(self._on_canvas_view_changed)
         self.canvas.hover_changed.connect(self._update_hover_readout)
         self.canvas.highlight_changed.connect(self._on_canvas_highlight_changed)
@@ -2758,72 +3223,141 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.sig_dock.setMinimumWidth(315)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sig_dock)
 
-        # Right Dock: Tabbed Cursors / Markers / Search
+        # Right Dock: Redesigned Signal Properties (adaptive to simulation mode; keeps all tools)
         self.right_tabs = QTabWidget()
 
-        # Tab 1: Cursors & FFT
-        cur_tab = QWidget()
-        rv = QVBoxLayout(cur_tab)
-        self.cursor_lbl = QLabel("A: —  |  B: —\nΔ: —  |  1/Δ: —")
-        self.cursor_lbl.setFont(QFont("Consolas", 9))
-        self.cursor_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        rv.addWidget(self.cursor_lbl)
+        # Tab 1: Signal Properties (stats, AC plot option, markers & deltas)
+        prop_tab = QWidget()
+        pv = QVBoxLayout(prop_tab)
+        pv.setContentsMargins(6, 6, 6, 6)
+        pv.setSpacing(6)
 
-        self.cursor_table = QTableWidget(0, 4)
-        self.cursor_table.setHorizontalHeaderLabels(["Trace", "At A", "At B", "Δ"])
-        self.cursor_table.verticalHeader().setVisible(False)
-        self.cursor_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        rv.addWidget(self.cursor_table, stretch=1)
+        self.mode_badge_lbl = QLabel("TRANSIENT")
+        self.mode_badge_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.mode_badge_lbl.setStyleSheet(
+            "background-color: #132a3e; color: #4cc9f0; border: 1px solid #245172; "
+            "border-radius: 4px; padding: 3px 8px; font-weight: bold; font-size: 10px;"
+        )
+        self.mode_info_lbl = QLabel("No waveform loaded")
+        self.mode_info_lbl.setStyleSheet("color: #8ea0b8; font-size: 10px;")
+        self.mode_info_lbl.setWordWrap(True)
+        pv.addWidget(self.mode_badge_lbl)
+        pv.addWidget(self.mode_info_lbl)
 
-        rv.addWidget(QLabel("FFT Spectrum Trace:"))
+        # Inline AC Plot mode control (visible ONLY during AC sweep)
+        self.ac_panel_box = QWidget()
+        ac_pf = QFormLayout(self.ac_panel_box)
+        ac_pf.setContentsMargins(0, 2, 0, 2)
+        self.ac_panel_combo = QComboBox()
+        for label, key in (("Magnitude (dB)", "mag_db"), ("Phase (°)", "phase"), ("Real", "real")):
+            self.ac_panel_combo.addItem(label, key)
+        self.ac_panel_combo.currentIndexChanged.connect(self._on_ac_panel_combo_changed)
+        ac_pf.addRow("AC Plot Mode:", self.ac_panel_combo)
+        self.ac_panel_box.setVisible(False)
+        pv.addWidget(self.ac_panel_box)
+
+        # Selected Signal info & statistics
+        sig_hdr = QLabel("SELECTED SIGNAL")
+        sig_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.7px;")
+        pv.addWidget(sig_hdr)
+        self.prop_sig_lbl = QLabel("Select a signal in the tree or click a legend chip.")
+        self.prop_sig_lbl.setWordWrap(True)
+        self.prop_sig_lbl.setStyleSheet("color: #d9e1ec; font-weight: 600;")
+        pv.addWidget(self.prop_sig_lbl)
+
+        self.prop_table = QTableWidget(0, 2)
+        self.prop_table.setHorizontalHeaderLabels(["Property", "Value"])
+        self.prop_table.verticalHeader().setVisible(False)
+        self.prop_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.prop_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.prop_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.prop_table.setMinimumHeight(95)
+        self.prop_table.setMaximumHeight(165)
+        pv.addWidget(self.prop_table)
+
+        # Markers section (interactive point & line markers; hidden in DC OP table mode)
+        self.markers_section = QWidget()
+        mv = QVBoxLayout(self.markers_section)
+        mv.setContentsMargins(0, 2, 0, 0)
+        mv.setSpacing(5)
+        mk_hdr = QLabel("MARKERS")
+        mk_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold; letter-spacing: 0.7px;")
+        mv.addWidget(mk_hdr)
+
+        mk_btns = QHBoxLayout()
+        mk_btns.setSpacing(3)
+        for label, tip, fn in (
+            ("+Pt", "Drop a point marker at view center", self._quick_add_point_marker),
+            ("+V", "Drop a vertical line marker at view center", self._quick_add_vline_marker),
+            ("+H", "Drop a horizontal line marker at view center", self._quick_add_hline_marker),
+            ("Edit", "Edit selected marker label", self._rename_selected_marker),
+            ("Del", "Delete selected marker", self._delete_selected_marker),
+            ("Clear", "Remove all markers", self.canvas.clear_markers),
+        ):
+            b = QPushButton(label)
+            b.setToolTip(tip)
+            b.setStyleSheet("padding: 3px 5px; font-size: 10px;")
+            b.clicked.connect(fn)
+            mk_btns.addWidget(b)
+        mv.addLayout(mk_btns)
+
+        self.marker_list = QListWidget()
+        self.marker_list.setFont(QFont("Consolas", 8))
+        self.marker_list.setMinimumHeight(88)
+        self.marker_list.itemSelectionChanged.connect(self._on_marker_list_selected)
+        self.marker_list.itemDoubleClicked.connect(lambda _: self._jump_selected_marker())
+        mv.addWidget(self.marker_list, stretch=1)
+
+        dt_form = QFormLayout()
+        dt_form.setContentsMargins(0, 0, 0, 0)
+        dt_form.setSpacing(4)
+        self.mk_from_combo = QComboBox()
+        self.mk_to_combo = QComboBox()
+        self.mk_from_combo.currentIndexChanged.connect(self._update_marker_delta)
+        self.mk_to_combo.currentIndexChanged.connect(self._update_marker_delta)
+        self.mk_delta_lbl = QLabel("Δ: —")
+        self.mk_delta_lbl.setFont(QFont("Consolas", 8))
+        self.mk_delta_lbl.setStyleSheet("color: #4cc9f0;")
+        dt_form.addRow("From", self.mk_from_combo)
+        dt_form.addRow("To", self.mk_to_combo)
+        dt_form.addRow("", self.mk_delta_lbl)
+        mv.addLayout(dt_form)
+        pv.addWidget(self.markers_section, stretch=1)
+        self.prop_bottom_spacer = QWidget()
+        self.prop_bottom_spacer.setVisible(False)
+        pv.addWidget(self.prop_bottom_spacer, stretch=1)
+        self.right_tabs.addTab(prop_tab, "Signal Properties")
+
+        # Tab 2: Tools (preserves FFT & Edge/Value Search; adapts per simulation mode)
+        tools_tab = QWidget()
+        tv = QVBoxLayout(tools_tab)
+        tv.setContentsMargins(6, 6, 6, 6)
+        tv.setSpacing(8)
+
+        self.fft_section = QWidget()
+        fft_lay = QVBoxLayout(self.fft_section)
+        fft_lay.setContentsMargins(0, 0, 0, 0)
+        fft_hdr = QLabel("FFT SPECTRUM")
+        fft_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold;")
+        fft_lay.addWidget(fft_hdr)
         fft_row = QHBoxLayout()
         self.fft_combo = QComboBox()
         fft_btn = QPushButton("Compute FFT")
         fft_btn.clicked.connect(self._run_fft)
         fft_row.addWidget(self.fft_combo, stretch=1)
         fft_row.addWidget(fft_btn)
-        rv.addLayout(fft_row)
-        self.right_tabs.addTab(cur_tab, "Cursors && FFT")
+        fft_lay.addLayout(fft_row)
+        tv.addWidget(self.fft_section)
 
-        # Tab 2: Named Markers (A-Z)
-        mk_tab = QWidget()
-        ml = QVBoxLayout(mk_tab)
-        mk_btns = QHBoxLayout()
-        for label, fn in (
-            ("+ At A", self._add_marker_at_cursor_a),
-            ("Jump", self._jump_selected_marker),
-            ("Rename", self._rename_selected_marker),
-            ("Delete", self._delete_selected_marker),
-        ):
-            b = QPushButton(label)
-            b.clicked.connect(fn)
-            mk_btns.addWidget(b)
-        ml.addLayout(mk_btns)
-
-        self.marker_list = QListWidget()
-        self.marker_list.setFont(QFont("Consolas", 9))
-        self.marker_list.itemDoubleClicked.connect(lambda _: self._jump_selected_marker())
-        ml.addWidget(self.marker_list, stretch=1)
-
-        dt_form = QFormLayout()
-        self.mk_from_combo = QComboBox()
-        self.mk_to_combo = QComboBox()
-        self.mk_from_combo.currentIndexChanged.connect(self._update_marker_delta)
-        self.mk_to_combo.currentIndexChanged.connect(self._update_marker_delta)
-        self.mk_delta_lbl = QLabel("Δt: —")
-        self.mk_delta_lbl.setFont(QFont("Consolas", 9))
-        dt_form.addRow("From", self.mk_from_combo)
-        dt_form.addRow("To", self.mk_to_combo)
-        dt_form.addRow("", self.mk_delta_lbl)
-        ml.addLayout(dt_form)
-        self.right_tabs.addTab(mk_tab, "Markers")
-
-        # Tab 3: Edge & Value Search
-        sr_tab = QWidget()
-        sf = QFormLayout(sr_tab)
+        self.search_section = QWidget()
+        sr_lay = QVBoxLayout(self.search_section)
+        sr_lay.setContentsMargins(0, 0, 0, 0)
+        sr_hdr = QLabel("EDGE && VALUE SEARCH")
+        sr_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold;")
+        sr_lay.addWidget(sr_hdr)
+        sf = QFormLayout()
+        sf.setContentsMargins(0, 0, 0, 0)
         self.search_sig_combo = QComboBox()
-        self.search_cursor_combo = QComboBox()
-        self.search_cursor_combo.addItems(["Cursor A", "Cursor B"])
         self.search_edge_combo = QComboBox()
         self.search_edge_combo.addItems(["Any Edge", "Rising Edge", "Falling Edge"])
         edge_row = QHBoxLayout()
@@ -2846,18 +3380,48 @@ class WaveformAnalyzerWindow(QMainWindow):
 
         self.search_status_lbl = QLabel("")
         self.search_status_lbl.setWordWrap(True)
+        self.search_status_lbl.setStyleSheet("color: #8ea0b8; font-size: 10px;")
         sf.addRow("Signal", self.search_sig_combo)
-        sf.addRow("Move", self.search_cursor_combo)
         sf.addRow("Edge Type", self.search_edge_combo)
         sf.addRow(edge_row)
         sf.addRow("Value", self.search_val_edit)
         sf.addRow(val_row)
         sf.addRow(self.search_status_lbl)
-        self.right_tabs.addTab(sr_tab, "Search")
+        sr_lay.addLayout(sf)
+        tv.addWidget(self.search_section)
 
-        self.meas_dock = QDockWidget("Cursors, Markers && Search", self)
+        self.ac_readout_section = QWidget()
+        ac_rl = QVBoxLayout(self.ac_readout_section)
+        ac_rl.setContentsMargins(0, 0, 0, 0)
+        ac_hdr = QLabel("AC READOUT")
+        ac_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold;")
+        ac_rl.addWidget(ac_hdr)
+        self.ac_readout_lbl = QLabel("Load an AC sweep to inspect gain/phase.")
+        self.ac_readout_lbl.setWordWrap(True)
+        self.ac_readout_lbl.setFont(QFont("Consolas", 8))
+        ac_rl.addWidget(self.ac_readout_lbl)
+        self.ac_readout_section.setVisible(False)
+        tv.addWidget(self.ac_readout_section)
+
+        self.op_summary_section = QWidget()
+        op_sl = QVBoxLayout(self.op_summary_section)
+        op_sl.setContentsMargins(0, 0, 0, 0)
+        op_hdr = QLabel("OPERATING POINT SUMMARY")
+        op_hdr.setStyleSheet("color: #7c90ad; font-size: 10px; font-weight: bold;")
+        op_sl.addWidget(op_hdr)
+        self.op_summary_lbl = QLabel("No operating point loaded.")
+        self.op_summary_lbl.setWordWrap(True)
+        self.op_summary_lbl.setStyleSheet("color: #d9e1ec; font-size: 11px;")
+        op_sl.addWidget(self.op_summary_lbl)
+        self.op_summary_section.setVisible(False)
+        tv.addWidget(self.op_summary_section)
+
+        tv.addStretch(1)
+        self.right_tabs.addTab(tools_tab, "Analysis Tools")
+
+        self.meas_dock = QDockWidget("Signal Properties", self)
         self.meas_dock.setWidget(self.right_tabs)
-        self.meas_dock.setMinimumWidth(280)
+        self.meas_dock.setMinimumWidth(295)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.meas_dock)
 
         # Bottom Dock: Math Expression Bar
@@ -3043,19 +3607,81 @@ class WaveformAnalyzerWindow(QMainWindow):
         else:
             self._split_buses.clear()
             self._math_exprs.clear()
-            self.canvas.markers.clear()
+            self.canvas.clear_markers()
             self.entries = []
             self._populate_tree()
             self.canvas.set_waveform(wf, keep_view=False)
             self.log_x_act.setChecked(self.canvas.log_x)
             self._refresh_marker_ui()
-        n_pts = len(wf.scale.real) if wf.scale else 0
+        self._apply_mode_ui()
+        n_pts = len(wf.scale.real) if wf.scale else max((len(t.real) for t in wf.analog), default=0)
         gl_tag = "OpenGL" if _USE_OPENGL else "SW"
         reloaded = " (kept view layout)" if preserve else ""
         self.statusBar().showMessage(
-            f"Loaded {p.name} [{gl_tag}]{reloaded} | plot={wf.plot_name} | {n_pts:,} analog pts | "
-            f"{len(wf.analog)} analog, {len(wf.digital)} digital"
+            f"Loaded {p.name} [{gl_tag}]{reloaded} | mode={self.canvas.analysis_mode.upper()} | "
+            f"{n_pts:,} pts | {len(wf.analog)} analog, {len(wf.digital)} digital"
         )
+
+    def plot_signals(self, signals: list[str], replace: bool = False) -> None:
+        """Programmatic hook for GUI sync: show/add requested analog/digital signals."""
+        if not self.wf or not signals:
+            return
+        wanted = {s.lower() for s in signals}
+        wanted_resolved = {self.wf._resolve_alias(s).lower() for s in signals}
+        targets = wanted | wanted_resolved
+        present: set[str] = set()
+
+        def _walk(items: list[WaveEntry]) -> None:
+            for e in items:
+                if e.kind == "group":
+                    _walk(e.children)
+                    continue
+                hit = (
+                    e.name.lower() in targets
+                    or self.wf.aliases.get(e.name, "").lower() in targets
+                    or self.wf._resolve_alias(e.name).lower() in targets
+                )
+                if hit:
+                    e.visible = True
+                    present.add(e.name.lower())
+                    if e.name in self.wf.aliases:
+                        present.add(self.wf.aliases[e.name].lower())
+                elif replace:
+                    e.visible = False
+
+        _walk(self.entries)
+        for s in signals:
+            sl = s.lower()
+            if sl in present:
+                continue
+            at = self.wf.find_analog(s)
+            if at is not None and not at.is_scale and at.name.lower() not in present:
+                self.entries.append(WaveEntry(kind="analog", name=at.name, visible=True))
+                present.add(at.name.lower())
+                continue
+            dt = self.wf.find_digital(s)
+            if dt is not None and dt.name.lower() not in present:
+                self.entries.append(WaveEntry(kind="digital", name=dt.name, visible=True))
+                present.add(dt.name.lower())
+        self.canvas.set_entries(self.entries, self.wf)
+        self._render_tree()
+
+    def zoom_time_range(
+        self,
+        t_start: Optional[float] = None,
+        t_end: Optional[float] = None,
+        fit_all: bool = False,
+    ) -> None:
+        """Programmatic hook for GUI sync: zoom canvas X range or fit all."""
+        if fit_all:
+            self.canvas.fit_all()
+            return
+        if t_start is not None and t_end is not None and float(t_end) > float(t_start):
+            self.canvas._push_zoom_state()
+            self.canvas.x_min = float(t_start)
+            self.canvas.x_max = float(t_end)
+            self.canvas.view_changed.emit()
+            self.canvas.update()
 
     def export_session_dict(self) -> dict:
         return {
@@ -3073,13 +3699,8 @@ class WaveformAnalyzerWindow(QMainWindow):
                 "ac_mode": self.canvas.ac_mode,
                 "bus_radix": self.canvas.bus_radix,
             },
-            "cursors": {
-                "a": self.canvas.cursor_a,
-                "b": self.canvas.cursor_b,
-                "show": self.canvas.show_cursors,
-                "snap": self.canvas.snap_cursors,
-            },
-            "markers": {k: [t, note] for k, (t, note) in sorted(self.canvas.markers.items())},
+            "point_markers": [dict(m) for m in self.canvas.point_markers],
+            "line_markers": [dict(m) for m in self.canvas.line_markers],
         }
 
     def apply_session_dict(self, data: dict, keep_missing: bool = False) -> None:
@@ -3177,24 +3798,16 @@ class WaveformAnalyzerWindow(QMainWindow):
                 self.canvas.x_min, self.canvas.x_max = x0, x1
                 self.canvas.y_min, self.canvas.y_max = y0, y1
 
-        cur = data.get("cursors", {})
-        if "a" in cur:
-            self.canvas.cursor_a = float(cur["a"])
-        if "b" in cur:
-            self.canvas.cursor_b = float(cur["b"])
-        self.canvas.show_cursors = bool(cur.get("show", self.canvas.show_cursors))
-        self.canvas.snap_cursors = bool(cur.get("snap", self.canvas.snap_cursors))
-        self.snap_act.setChecked(self.canvas.snap_cursors)
-
-        self.canvas.markers = {}
-        for k, pair in data.get("markers", {}).items():
-            if len(k) == 1 and "A" <= k.upper() <= "Z" and isinstance(pair, (list, tuple)) and len(pair) >= 1:
-                note = str(pair[1]) if len(pair) >= 2 else ""
-                self.canvas.markers[k.upper()] = (float(pair[0]), note)
+        self.canvas.point_markers = [dict(m) for m in data.get("point_markers", []) if isinstance(m, dict)]
+        self.canvas.line_markers = [dict(m) for m in data.get("line_markers", []) if isinstance(m, dict)]
+        self.canvas.selected_marker_id = None
+        if "a" in data.get("cursors", {}):
+            self.snap_act.setChecked(bool(data["cursors"].get("snap", self.canvas.snap_markers)))
 
         self._render_tree()
+        self._apply_mode_ui()
         self._refresh_marker_ui()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
         self._sync_scrollbars()
         self.canvas.update()
 
@@ -3371,7 +3984,7 @@ class WaveformAnalyzerWindow(QMainWindow):
             return
         entry.radix = radix
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _set_all_visible(self, visible: bool) -> None:
         if not self.wf:
@@ -3397,7 +4010,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         self._render_tree()
         self.canvas._fit_y()
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _render_tree(self) -> None:
         self.trace_tree.blockSignals(True)
@@ -3497,7 +4110,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.canvas.set_entries(self.entries, self.wf)
         # Re-render so inline Style/Color item widgets remain attached after drag-and-drop.
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _apply_signal_filter(self, pattern: str) -> None:
         q = pattern.strip()
@@ -3539,7 +4152,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         if e and e.kind == "group":
             e.collapsed = collapsed
             self.canvas.update()
-            self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+            self._refresh_properties_panel()
 
     def _on_trace_toggle(self, item: QTreeWidgetItem, _col: int) -> None:
         if not self.wf:
@@ -3559,7 +4172,7 @@ class WaveformAnalyzerWindow(QMainWindow):
                 tr.visible = checked
         self.canvas._fit_y()
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _add_group(self) -> None:
         name, ok = QInputDialog.getText(self, "New Signal Group", "Group name:", text="Group")
@@ -3586,7 +4199,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.entries.append(grp)
         self.canvas.set_entries(self.entries, self.wf)
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _add_divider(self) -> None:
         label, ok = QInputDialog.getText(
@@ -3642,7 +4255,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.entries.append(new_bus)
         self.canvas.set_entries(self.entries, self.wf)
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _split_bus(self, entry: WaveEntry) -> None:
         if not entry.custom:
@@ -3651,7 +4264,7 @@ class WaveformAnalyzerWindow(QMainWindow):
         self._replace_entry(entry, children)
         self.canvas.set_entries(self.entries, self.wf)
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _slice_bus(self, entry: WaveEntry) -> None:
         if not self.wf or not entry.members:
@@ -3679,14 +4292,14 @@ class WaveformAnalyzerWindow(QMainWindow):
         self.entries.append(new_bus)
         self.canvas.set_entries(self.entries, self.wf)
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _reverse_bus(self, entry: WaveEntry) -> None:
         entry.members = list(reversed(entry.members))
         entry.reversed = not entry.reversed
         self._render_tree()
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _pick_entry_color(self, entry: WaveEntry) -> None:
         init = QColor(entry.color) if entry.color else QColor("#4cc9f0")
@@ -3749,7 +4362,7 @@ class WaveformAnalyzerWindow(QMainWindow):
     def _render_and_refresh(self) -> None:
         self.canvas.set_entries(self.entries, self.wf)
         self._render_tree()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _rename_entry(self, entry: WaveEntry) -> None:
         name, ok = QInputDialog.getText(self, "Rename", "Name / label:", text=entry.name)
@@ -3762,14 +4375,21 @@ class WaveformAnalyzerWindow(QMainWindow):
         entry.radix = radix
         self._render_and_refresh()
 
-    # ---- Toolbar Actions ----
+    # ---- Toolbar Actions & Mode-Adaptive UI ----
 
-    def _toggle_cursors(self, checked: bool) -> None:
-        self.canvas.show_cursors = checked
+    def _open_preferences(self) -> None:
+        dlg = PreferencesDialog(self, on_apply=self.apply_preferences)
+        dlg.exec()
+
+    def apply_preferences(self, prefs: MixSimPreferences) -> None:
+        self.canvas.prefs = prefs
+        self.canvas.snap_markers = prefs.snap_to_edges
+        self.canvas.show_marker_labels = prefs.show_marker_labels
+        self.snap_act.setChecked(prefs.snap_to_edges)
         self.canvas.update()
 
     def _toggle_snap(self, checked: bool) -> None:
-        self.canvas.snap_cursors = checked
+        self.canvas.snap_markers = checked
 
     def _toggle_log_x(self, checked: bool) -> None:
         self.canvas.log_x = checked
@@ -3787,131 +4407,272 @@ class WaveformAnalyzerWindow(QMainWindow):
             e.radix = radix
         self._render_tree()
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _on_ac_combo_changed(self, idx: int) -> None:
         mode = self.ac_combo.itemData(idx)
         if mode:
             self._set_ac_mode(str(mode))
 
+    def _on_ac_panel_combo_changed(self, idx: int) -> None:
+        mode = self.ac_panel_combo.itemData(idx)
+        if mode:
+            self._set_ac_mode(str(mode))
+
     def _set_ac_mode(self, mode: str) -> None:
         self.canvas.ac_mode = mode
+        for cb in (self.ac_combo, self.ac_panel_combo):
+            idx = cb.findData(mode)
+            if idx >= 0 and cb.currentIndex() != idx:
+                cb.blockSignals(True)
+                cb.setCurrentIndex(idx)
+                cb.blockSignals(False)
         self.canvas._fit_y()
         self.canvas.update()
-        self._update_cursor_table(self.canvas.cursor_a, self.canvas.cursor_b)
+        self._refresh_properties_panel()
 
     def _sync_zoom_actions(self) -> None:
         self.zoom_undo_act.setEnabled(self.canvas.can_zoom_undo())
         self.zoom_redo_act.setEnabled(self.canvas.can_zoom_redo())
 
-    # ---- Named Markers (A-Z) ----
+    def _apply_mode_ui(self) -> None:
+        """Adapt toolbar, central tabs, and right-side Signal Properties panel to simulation type."""
+        mode = detect_analysis_mode(self.wf)
+        self.canvas.analysis_mode = mode
+        self.canvas.x_unit = x_unit_for_mode(self.wf, mode)
+        has_buses = any(e.kind == "bus" for e in _iter_leaves(self.entries))
 
-    def _next_free_marker(self) -> Optional[str]:
-        for code in range(ord("A"), ord("Z") + 1):
-            ch = chr(code)
-            if ch not in self.canvas.markers:
-                return ch
-        return None
+        self.bus_tb_act_lbl.setVisible(has_buses and mode != "op")
+        self.bus_tb_act_cb.setVisible(has_buses and mode != "op")
+        self.ac_tb_act_lbl.setVisible(mode == "ac")
+        self.ac_tb_act_cb.setVisible(mode == "ac")
+        self.ac_panel_box.setVisible(mode == "ac")
 
-    def _add_marker_at_cursor_a(self) -> None:
-        letter = self._next_free_marker()
-        if letter is None:
-            QMessageBox.information(self, "Markers Full", "All 26 markers (A–Z) are already placed.")
+        self.fft_section.setVisible(mode == "tran" and bool(self.wf and self.wf.analog))
+        self.search_section.setVisible(mode == "tran")
+        self.ac_readout_section.setVisible(mode == "ac")
+        self.op_summary_section.setVisible(mode == "op")
+
+        self.tabs.setTabVisible(0, mode != "op")
+        self.tabs.setTabVisible(1, mode == "tran")
+        self.tabs.setTabVisible(2, mode == "op")
+        self.math_dock.setVisible(mode != "op")
+        self.markers_section.setVisible(mode != "op")
+        self.prop_bottom_spacer.setVisible(mode == "op")
+        for act in (
+            self.box_zoom_act, self.pan_act, self.pt_marker_act, self.vline_act,
+            self.hline_act, self.clear_markers_act, self.fit_act,
+            self.zoom_undo_act, self.zoom_redo_act, self.snap_act, self.log_x_act,
+        ):
+            act.setVisible(mode != "op")
+
+        badge_styles = {
+            "tran": ("TRANSIENT", "#132a3e", "#4cc9f0", "#245172"),
+            "ac": ("AC SWEEP", "#2a1e3e", "#c77dff", "#573b82"),
+            "dc": ("DC SWEEP", "#1e3428", "#70e000", "#3a694c"),
+            "op": ("DC OPERATING POINT", "#3b2c15", "#ffd166", "#7a5b24"),
+        }
+        title, bg, fg, bd = badge_styles.get(mode, badge_styles["tran"])
+        self.mode_badge_lbl.setText(title)
+        self.mode_badge_lbl.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border: 1px solid {bd}; "
+            "border-radius: 4px; padding: 3px 8px; font-weight: bold; font-size: 10px;"
+        )
+
+        if self.wf is not None:
+            sc = self.wf.scale
+            if mode == "op":
+                self._populate_op_table()
+                self.tabs.setCurrentWidget(self.op_tab)
+                n_nodes = sum(1 for t in self.wf.analog if not t.is_scale)
+                self.mode_info_lbl.setText(f"Steady-state DC bias solution · {n_nodes} node/branch value(s)")
+                self.op_summary_lbl.setText(
+                    f"Showing steady-state DC voltages and branch currents for {n_nodes} signal(s).\n"
+                    "Use the filter box above the table or click 'Copy CSV' to export."
+                )
+            elif sc is not None and len(sc.real) > 0:
+                self.mode_info_lbl.setText(
+                    f"{len(sc.real):,} pts  ·  {format_eng(float(sc.real[0]), self.canvas.x_unit)} → "
+                    f"{format_eng(float(sc.real[-1]), self.canvas.x_unit)}"
+                )
+                if self.tabs.currentWidget() is self.op_tab:
+                    self.tabs.setCurrentWidget(self.wave_tab)
+        else:
+            self.mode_info_lbl.setText("No waveform loaded")
+        self._refresh_properties_panel()
+
+    def _populate_op_table(self) -> None:
+        if not self.wf:
+            self.op_table.setRowCount(0)
             return
-        note, ok = QInputDialog.getText(self, f"Add Marker {letter}", "Optional label:", text="")
-        if not ok:
-            return
-        self.canvas.markers[letter] = (self.canvas.cursor_a, note.strip())
+        rows = [t for t in self.wf.analog if not t.is_scale and len(t.real) > 0]
+        self.op_table.setSortingEnabled(False)
+        self.op_table.setRowCount(len(rows))
+        for r, tr in enumerate(rows):
+            low = tr.name.lower()
+            is_curr = low.startswith("i(") or low.endswith("#branch")
+            kind = "Current" if is_curr else "Voltage"
+            unit = "A" if is_curr else "V"
+            val = float(tr.real[0])
+            self.op_table.setItem(r, 0, QTableWidgetItem(tr.name))
+            self.op_table.setItem(r, 1, QTableWidgetItem(kind))
+            vi = QTableWidgetItem(format_eng(val, unit))
+            vi.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.op_table.setItem(r, 2, vi)
+            self.op_table.setItem(r, 3, QTableWidgetItem(unit))
+        self.op_table.setSortingEnabled(True)
+        self._filter_op_table(self.op_filter_edit.text())
+
+    def _filter_op_table(self, query: str) -> None:
+        q = query.strip().lower()
+        for r in range(self.op_table.rowCount()):
+            it = self.op_table.item(r, 0)
+            match = (not q) or (it is not None and q in it.text().lower())
+            self.op_table.setRowHidden(r, not match)
+
+    def _copy_op_csv(self) -> None:
+        lines = ["Signal,Type,Value,Unit"]
+        for r in range(self.op_table.rowCount()):
+            if self.op_table.isRowHidden(r):
+                continue
+            vals = [self.op_table.item(r, c).text() if self.op_table.item(r, c) else "" for c in range(4)]
+            lines.append(",".join(vals))
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText("\n".join(lines))
+        self.statusBar().showMessage(f"Copied {len(lines) - 1} operating point row(s) as CSV")
+
+    # ---- Point & Line Markers ----
+
+    def _on_markers_changed(self) -> None:
         self._refresh_marker_ui()
-        self.canvas.update()
+        self._refresh_properties_panel()
 
-    def _selected_marker_letter(self) -> Optional[str]:
+    def _quick_add_point_marker(self) -> None:
+        cx = 0.5 * (self.canvas.x_min + self.canvas.x_max)
+        cy = 0.5 * (self.canvas.y_min + self.canvas.y_max)
+        tname = None
+        hl = self.canvas.highlighted_entry
+        if hl and hl.kind == "analog" and self.wf and self.wf.scale is not None:
+            tr = self.wf.find_analog(hl.name)
+            if tr is not None and len(tr.real) == len(self.wf.scale.real):
+                tname = tr.name
+                cy = float(np.interp(cx, self.wf.scale.real, self.canvas._trace_y(tr)))
+        self.canvas.add_point_marker(cx, cy, trace=tname)
+
+    def _quick_add_vline_marker(self) -> None:
+        cx = 0.5 * (self.canvas.x_min + self.canvas.x_max)
+        self.canvas.add_line_marker("v", cx)
+
+    def _quick_add_hline_marker(self) -> None:
+        cy = 0.5 * (self.canvas.y_min + self.canvas.y_max)
+        self.canvas.add_line_marker("h", cy)
+
+    def _selected_marker_id(self) -> Optional[str]:
         it = self.marker_list.currentItem()
-        return str(it.data(Qt.ItemDataRole.UserRole)) if it is not None else None
+        if it is not None:
+            return str(it.data(Qt.ItemDataRole.UserRole))
+        return self.canvas.selected_marker_id
+
+    def _on_marker_list_selected(self) -> None:
+        it = self.marker_list.currentItem()
+        if it is not None:
+            self.canvas.selected_marker_id = str(it.data(Qt.ItemDataRole.UserRole))
+            self.canvas.update()
 
     def _jump_selected_marker(self) -> None:
-        letter = self._selected_marker_letter()
-        if letter and letter in self.canvas.markers:
-            t, _note = self.canvas.markers[letter]
-            self.canvas.cursor_a = t
-            self.canvas.center_on_time(t)
-            self.canvas.cursors_changed.emit(self.canvas.cursor_a, self.canvas.cursor_b)
+        mid = self._selected_marker_id()
+        kind, m = self.canvas.find_marker(mid)
+        if m is None:
+            return
+        if kind == "point":
+            self.canvas.center_on_time(m["x"])
+        elif m["orientation"] == "v":
+            self.canvas.center_on_time(m["value"])
 
     def _rename_selected_marker(self) -> None:
-        letter = self._selected_marker_letter()
-        if not letter or letter not in self.canvas.markers:
-            return
-        t, old_note = self.canvas.markers[letter]
-        note, ok = QInputDialog.getText(self, f"Label Marker {letter}", "Label:", text=old_note)
-        if not ok:
-            return
-        self.canvas.markers[letter] = (t, note.strip())
-        self._refresh_marker_ui()
-        self.canvas.update()
+        mid = self._selected_marker_id()
+        if mid:
+            self.canvas._edit_marker_dialog(mid)
 
     def _delete_selected_marker(self) -> None:
-        letter = self._selected_marker_letter()
-        if letter and letter in self.canvas.markers:
-            del self.canvas.markers[letter]
-            self._refresh_marker_ui()
-            self.canvas.update()
+        mid = self._selected_marker_id()
+        if mid:
+            self.canvas.delete_marker(mid)
 
     def _refresh_marker_ui(self) -> None:
         prev_from = self.mk_from_combo.currentData()
         prev_to = self.mk_to_combo.currentData()
+        self.marker_list.blockSignals(True)
         self.marker_list.clear()
         self.mk_from_combo.blockSignals(True)
         self.mk_to_combo.blockSignals(True)
         self.mk_from_combo.clear()
         self.mk_to_combo.clear()
-        self.mk_from_combo.addItem("Cursor A", ("cursor", "a"))
-        self.mk_from_combo.addItem("Cursor B", ("cursor", "b"))
-        self.mk_to_combo.addItem("Cursor A", ("cursor", "a"))
-        self.mk_to_combo.addItem("Cursor B", ("cursor", "b"))
 
-        u = self.canvas.x_unit
-        for letter in sorted(self.canvas.markers):
-            t, note = self.canvas.markers[letter]
-            text = f"{letter}: {format_eng(t, u)}" + (f"  ({note})" if note else "")
-            self.marker_list.addItem(text)
-            self.marker_list.item(self.marker_list.count() - 1).setData(Qt.ItemDataRole.UserRole, letter)
-            lbl = f"{letter} ({note})" if note else letter
-            self.mk_from_combo.addItem(lbl, ("marker", letter))
-            self.mk_to_combo.addItem(lbl, ("marker", letter))
+        xu = self.canvas.x_unit
+        yu = self.canvas._y_unit()
+        all_items: list[tuple[str, str]] = []
+        for m in self.canvas.point_markers:
+            note = f" ({m['note']})" if m.get("note") else ""
+            tr = f" [{m['trace']}]" if m.get("trace") else ""
+            txt = f"{m['label']}: ({format_eng(m['x'], xu)}, {format_eng(m['y'], yu)}){tr}{note}"
+            li = QListWidgetItem(txt)
+            li.setData(Qt.ItemDataRole.UserRole, m["id"])
+            self.marker_list.addItem(li)
+            if m["id"] == self.canvas.selected_marker_id:
+                self.marker_list.setCurrentItem(li)
+            all_items.append((m["label"], m["id"]))
+        for m in self.canvas.line_markers:
+            note = f" ({m['note']})" if m.get("note") else ""
+            unit = xu if m["orientation"] == "v" else yu
+            axis = "X" if m["orientation"] == "v" else "Y"
+            txt = f"{m['label']}: {axis}={format_eng(m['value'], unit)}{note}"
+            li = QListWidgetItem(txt)
+            li.setData(Qt.ItemDataRole.UserRole, m["id"])
+            self.marker_list.addItem(li)
+            if m["id"] == self.canvas.selected_marker_id:
+                self.marker_list.setCurrentItem(li)
+            all_items.append((m["label"], m["id"]))
 
-        if prev_from is not None:
-            idx = self.mk_from_combo.findData(prev_from)
-            if idx >= 0:
-                self.mk_from_combo.setCurrentIndex(idx)
-        if prev_to is not None:
-            idx = self.mk_to_combo.findData(prev_to)
-            if idx >= 0:
-                self.mk_to_combo.setCurrentIndex(idx)
-        else:
-            self.mk_to_combo.setCurrentIndex(1)
+        for lbl, mid in all_items:
+            self.mk_from_combo.addItem(lbl, mid)
+            self.mk_to_combo.addItem(lbl, mid)
+
+        if prev_from is not None and (idx := self.mk_from_combo.findData(prev_from)) >= 0:
+            self.mk_from_combo.setCurrentIndex(idx)
+        if prev_to is not None and (idx := self.mk_to_combo.findData(prev_to)) >= 0:
+            self.mk_to_combo.setCurrentIndex(idx)
+        if self.mk_to_combo.count() >= 2 and self.mk_to_combo.currentData() == self.mk_from_combo.currentData():
+            self.mk_to_combo.setCurrentIndex(1 if self.mk_from_combo.currentIndex() == 0 else 0)
+
+        self.marker_list.blockSignals(False)
         self.mk_from_combo.blockSignals(False)
         self.mk_to_combo.blockSignals(False)
         self._update_marker_delta()
 
-    def _ref_time(self, ref) -> Optional[float]:
-        if not ref:
-            return None
-        kind, key = ref
-        if kind == "cursor":
-            return self.canvas.cursor_a if key == "a" else self.canvas.cursor_b
-        if kind == "marker" and key in self.canvas.markers:
-            return self.canvas.markers[key][0]
-        return None
-
     def _update_marker_delta(self) -> None:
-        t0 = self._ref_time(self.mk_from_combo.currentData())
-        t1 = self._ref_time(self.mk_to_combo.currentData())
-        if t0 is None or t1 is None:
-            self.mk_delta_lbl.setText("Δt: —")
+        id0 = self.mk_from_combo.currentData()
+        id1 = self.mk_to_combo.currentData()
+        k0, m0 = self.canvas.find_marker(id0)
+        k1, m1 = self.canvas.find_marker(id1)
+        if m0 is None or m1 is None:
+            self.mk_delta_lbl.setText("Δ: — (place 2 markers)")
             return
-        dt = t1 - t0
-        inv = format_eng(1.0 / abs(dt), "Hz") if dt != 0.0 else "∞"
-        self.mk_delta_lbl.setText(f"Δ: {format_eng(dt, self.canvas.x_unit)}  |  1/Δ: {inv}")
+        xu = self.canvas.x_unit
+        yu = self.canvas._y_unit()
+        parts: list[str] = []
+        x0 = m0["x"] if k0 == "point" else (m0["value"] if m0["orientation"] == "v" else None)
+        x1 = m1["x"] if k1 == "point" else (m1["value"] if m1["orientation"] == "v" else None)
+        y0 = m0["y"] if k0 == "point" else (m0["value"] if m0["orientation"] == "h" else None)
+        y1 = m1["y"] if k1 == "point" else (m1["value"] if m1["orientation"] == "h" else None)
+        if x0 is not None and x1 is not None:
+            dx = x1 - x0
+            inv = format_eng(1.0 / abs(dx), "Hz") if (dx != 0.0 and xu == "s") else ""
+            parts.append(f"ΔX: {format_eng(dx, xu)}" + (f"  (1/ΔX: {inv})" if inv else ""))
+        if y0 is not None and y1 is not None:
+            parts.append(f"ΔY: {format_eng(y1 - y0, yu)}")
+        self.mk_delta_lbl.setText("  |  ".join(parts) if parts else "Δ: —")
 
     # ---- Edge & Value Search ----
 
@@ -3919,16 +4680,22 @@ class WaveformAnalyzerWindow(QMainWindow):
         key = self.search_sig_combo.currentData()
         return self._item_to_entry.get(key) if key is not None else None
 
+    def _search_anchor_time(self) -> float:
+        mid = self._selected_marker_id()
+        kind, m = self.canvas.find_marker(mid)
+        if m is not None:
+            if kind == "point":
+                return float(m["x"])
+            if m["orientation"] == "v":
+                return float(m["value"])
+        return 0.5 * (self.canvas.x_min + self.canvas.x_max)
+
     def _apply_search_result(self, t: Optional[float], desc: str) -> None:
         if t is None:
             self.search_status_lbl.setText(f"No {desc} found.")
             return
-        if self.search_cursor_combo.currentIndex() == 0:
-            self.canvas.cursor_a = t
-        else:
-            self.canvas.cursor_b = t
+        self.canvas.add_line_marker("v", t, note=desc)
         self.canvas.center_on_time(t)
-        self.canvas.cursors_changed.emit(self.canvas.cursor_a, self.canvas.cursor_b)
         self.search_status_lbl.setText(f"Found {desc} at {format_eng(t, self.canvas.x_unit)}")
 
     def _run_edge_search(self, direction: str) -> None:
@@ -3939,8 +4706,7 @@ class WaveformAnalyzerWindow(QMainWindow):
             self.search_status_lbl.setText("Select a signal first.")
             return
         edge = ("any", "rising", "falling")[self.search_edge_combo.currentIndex()]
-        t_from = self.canvas.cursor_a if self.search_cursor_combo.currentIndex() == 0 else self.canvas.cursor_b
-        t = find_edge_time(entry, self.wf, t_from, direction=direction, edge=edge)
+        t = find_edge_time(entry, self.wf, self._search_anchor_time(), direction=direction, edge=edge)
         self._apply_search_result(t, f"{direction} {edge} edge")
 
     def _run_value_search(self, direction: str) -> None:
@@ -3951,59 +4717,119 @@ class WaveformAnalyzerWindow(QMainWindow):
             self.search_status_lbl.setText("Select a digital signal or bus first.")
             return
         q = self.search_val_edit.text().strip()
-        t_from = self.canvas.cursor_a if self.search_cursor_combo.currentIndex() == 0 else self.canvas.cursor_b
         try:
-            t = find_bus_value_time(entry, self.wf, q, t_from, direction=direction)
+            t = find_bus_value_time(entry, self.wf, q, self._search_anchor_time(), direction=direction)
         except Exception as exc:
             self.search_status_lbl.setText(f"Error: {exc}")
             return
         self._apply_search_result(t, f"value {q}")
 
-    # ---- Cursor Table, FFT & Math ----
+    # ---- Signal Properties & Statistics Panel ----
 
-    def _update_cursor_table(self, t_a: float, t_b: float) -> None:
-        dt = t_b - t_a
-        inv = format_eng(1.0 / abs(dt), "Hz") if dt != 0.0 else "∞"
-        u = self.canvas.x_unit
-        self.cursor_lbl.setText(
-            f"A: {format_eng(t_a, u)}  |  B: {format_eng(t_b, u)}\n"
-            f"Δ: {format_eng(dt, u)}  |  1/Δ: {inv}"
-        )
-        self._update_marker_delta()
-        if not self.wf or not self.wf.scale:
-            self.cursor_table.setRowCount(0)
+    def _update_cursor_table(self, *_args) -> None:
+        """Compatibility hook refreshing the Signal Properties panel."""
+        self._refresh_properties_panel()
+
+    def _refresh_properties_panel(self) -> None:
+        mode = self.canvas.analysis_mode
+        if not self.wf:
+            self.prop_sig_lbl.setText("No waveform loaded.")
+            self.prop_table.setRowCount(0)
             return
-        sx = self.wf.scale.real
-        vis_analog = [
-            (e, t) for e, t in self.canvas._visible_analog_entries() if len(t.real) == len(sx)
-        ]
-        dig_rows = [(k, p) for k, p in self.canvas._digital_rows() if k in ("bus", "bit")]
-        self.cursor_table.setRowCount(len(vis_analog) + len(dig_rows))
-        for r, (_e, t) in enumerate(vis_analog):
-            ys = self.canvas._trace_y(t)
-            va = float(np.interp(t_a, sx, ys))
-            vb = float(np.interp(t_b, sx, ys))
-            self.cursor_table.setItem(r, 0, QTableWidgetItem(t.name))
-            self.cursor_table.setItem(r, 1, QTableWidgetItem(format_eng(va)))
-            self.cursor_table.setItem(r, 2, QTableWidgetItem(format_eng(vb)))
-            self.cursor_table.setItem(r, 3, QTableWidgetItem(format_eng(vb - va)))
-        _state_lbl = {0: "0", 1: "1", 2: "X", 3: "Z"}
-        base = len(vis_analog)
-        for idx, (kind, payload) in enumerate(dig_rows):
-            r = base + idx
-            if kind == "bus":
-                name, members, entry = payload
-                sa = bus_value_at(members, t_a, entry.radix)
-                sb = bus_value_at(members, t_b, entry.radix)
-            else:
-                tr, _entry = payload
-                sa = _state_lbl.get(digital_state_at(tr, t_a), "X")
-                sb = _state_lbl.get(digital_state_at(tr, t_b), "X")
-                name = tr.name
-            self.cursor_table.setItem(r, 0, QTableWidgetItem(name))
-            self.cursor_table.setItem(r, 1, QTableWidgetItem(sa))
-            self.cursor_table.setItem(r, 2, QTableWidgetItem(sb))
-            self.cursor_table.setItem(r, 3, QTableWidgetItem("—" if sa == sb else f"{sa}→{sb}"))
+
+        # Pick highlighted/selected signal, or first visible analog/digital signal.
+        entry = self.canvas.highlighted_entry
+        if entry is None:
+            sel = self.trace_tree.selectedItems()
+            if len(sel) == 1:
+                entry = self._entry_for_item(sel[0])
+        if entry is None or entry.kind not in ("analog", "digital", "bus"):
+            entry = next(
+                (e for e in _iter_leaves(self.entries) if e.kind in ("analog", "digital", "bus") and e.visible),
+                None,
+            )
+
+        rows: list[tuple[str, str]] = []
+        if entry is None:
+            self.prop_sig_lbl.setText("No visible signal selected.")
+        elif entry.kind == "analog":
+            tr = self.wf.find_analog(entry.name)
+            self.prop_sig_lbl.setText(f"{entry.name}  (Analog)")
+            if tr is not None and len(tr.real) > 0:
+                ys = self.canvas._trace_y(tr)
+                yu = self.canvas._y_unit()
+                if mode == "op":
+                    is_curr = tr.name.lower().startswith("i(") or tr.name.lower().endswith("#branch")
+                    rows = [
+                        ("Type", "Current" if is_curr else "Voltage"),
+                        ("DC Value", format_eng(float(tr.real[0]), "A" if is_curr else "V")),
+                    ]
+                elif mode == "ac":
+                    sc = self.wf.scale
+                    peak_i = int(np.argmax(ys))
+                    peak_v = float(ys[peak_i])
+                    peak_f = float(sc.real[peak_i]) if (sc is not None and len(sc.real) == len(ys)) else 0.0
+                    rows = [
+                        ("Peak", f"{format_eng(peak_v, yu)}"),
+                        ("Peak Freq", format_eng(peak_f, "Hz")),
+                        ("Min", format_eng(float(np.min(ys)), yu)),
+                        ("Samples", f"{len(ys):,}"),
+                    ]
+                    if sc is not None and len(sc.real) == len(ys) and self.canvas.ac_mode == "mag_db":
+                        below = np.where(ys <= peak_v - 3.0)[0]
+                        fc_txt = format_eng(float(sc.real[below[0]]), "Hz") if len(below) else "—"
+                        rows.append(("−3 dB Freq", fc_txt))
+                        self.ac_readout_lbl.setText(
+                            f"Trace: {tr.name}\n"
+                            f"Peak Gain: {peak_v:.2f} dB @ {format_eng(peak_f, 'Hz')}\n"
+                            f"−3 dB Point: {fc_txt}"
+                        )
+                elif mode == "dc":
+                    sc = self.wf.scale
+                    rows = [
+                        ("Start", format_eng(float(ys[0]))),
+                        ("End", format_eng(float(ys[-1]))),
+                        ("Min", format_eng(float(np.min(ys)))),
+                        ("Max", format_eng(float(np.max(ys)))),
+                    ]
+                    if sc is not None and len(sc.real) == len(ys) and float(sc.real[-1]) != float(sc.real[0]):
+                        slope = (float(ys[-1]) - float(ys[0])) / (float(sc.real[-1]) - float(sc.real[0]))
+                        rows.append(("Avg Slope", format_eng(slope)))
+                else:
+                    vmin, vmax = float(np.min(ys)), float(np.max(ys))
+                    vavg = float(np.mean(ys))
+                    vrms = float(np.sqrt(np.mean(ys * ys)))
+                    rows = [
+                        ("Min", format_eng(vmin)),
+                        ("Max", format_eng(vmax)),
+                        ("Pk-Pk", format_eng(vmax - vmin)),
+                        ("Mean", format_eng(vavg)),
+                        ("RMS", format_eng(vrms)),
+                        ("Samples", f"{len(ys):,}"),
+                    ]
+        elif entry.kind == "digital":
+            tr = self.wf.find_digital(entry.name)
+            self.prop_sig_lbl.setText(f"{entry.name}  (Digital)")
+            if tr is not None:
+                n_trans = max(0, len(tr.times) - 1)
+                rows = [("Transitions", str(n_trans))]
+                if len(tr.times) > 0:
+                    rows.append(("First Event", format_eng(float(tr.times[0]), "s")))
+                    rows.append(("Last Event", format_eng(float(tr.times[-1]), "s")))
+        elif entry.kind == "bus":
+            lbl = bus_label(entry, self.wf)
+            self.prop_sig_lbl.setText(f"{lbl}  (Bus)")
+            rows = [
+                ("Width", f"{len(entry.members)} bits"),
+                ("Format", entry.radix),
+            ]
+
+        self.prop_table.setRowCount(len(rows))
+        for r, (k, v) in enumerate(rows):
+            self.prop_table.setItem(r, 0, QTableWidgetItem(k))
+            vi = QTableWidgetItem(v)
+            vi.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.prop_table.setItem(r, 1, vi)
 
     def _run_fft(self) -> None:
         if not self.wf or not self.wf.scale:

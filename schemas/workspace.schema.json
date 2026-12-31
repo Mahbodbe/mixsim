@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mixsim.local/schemas/workspace.schema.json",
+  "title": "MixSim Workspace Manifest (v2)",
+  "type": "object",
+  "required": ["schema_version", "name"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 2 },
+    "name": { "type": "string", "minLength": 1 },
+    "active_schematic": { "type": "string" },
+    "open_schematics": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "library_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": ["symbols"]
+    },
+    "model_paths": {
+      "type": "object",
+      "properties": {
+        "spice": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["models/spice"]
+        },
+        "verilog": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["models/verilog"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "default_sim": {
+      "type": "object",
+      "properties": {
+        "preset": { "type": "string", "default": "default" },
+        "auto_fallback": { "type": "boolean", "default": true },
+        "clk_hz": { "type": "number", "minimum": 0, "default": 0.0 },
+        "max_dt": { "type": "number", "minimum": 0, "default": 0.0 }
+      },
+      "additionalProperties": false
+    },
+    "default_bridge": {
+      "type": "object",
+      "properties": {
+        "vil": { "type": "number", "default": 0.8 },
+        "vih": { "type": "number", "default": 2.0 },
+        "vol": { "type": "number", "default": 0.0 },
+        "voh": { "type": "number", "default": 3.3 },
+        "t_rise": { "type": "number", "exclusiveMinimum": 0, "default": 1e-9 },
+        "t_fall": { "type": "number", "exclusiveMinimum": 0, "default": 1e-9 },
+        "r_out": { "type": "number", "minimum": 0, "default": 50.0 },
+        "rise_delay": { "type": "number", "minimum": 0, "default": 1e-9 },
+        "fall_delay": { "type": "number", "minimum": 0, "default": 1e-9 }
+      },
+      "additionalProperties": false
+    },
+    "runs_dir": { "type": "string", "default": "runs" }
+  },
+  "additionalProperties": false
+}

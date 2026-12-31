@@ -43,6 +43,10 @@ set(NGSPICE_SCRIPTS_DIR "${NGSPICE_PREFIX}/share/ngspice/scripts")
 
 # Pure C++20 core model & netlist compiler library (zero GUI dependencies)
 add_library(mixsim_core STATIC
+    src/core/model/symbol_definition.cpp
+    src/core/model/builtin_catalog.cpp
+    src/core/workspace/workspace.cpp
+    src/core/netlist/spice_model_parser.cpp
     src/core/netlist/connectivity.cpp
     src/core/netlist/netlist_compiler.cpp
     src/core/math/waveform_math.cpp
@@ -60,6 +64,8 @@ target_link_libraries(mixsim_core
 add_library(mixsim_sim STATIC
     src/sim/ngspice_driver/ngspice_driver.cpp
     src/sim/verilator_driver/verilator_driver.cpp
+    src/sim/verilator_driver/verilog_inspector.cpp
+    src/sim/verilator_driver/multi_block_wrapper.cpp
 )
 target_include_directories(mixsim_sim
     PUBLIC
@@ -79,7 +85,10 @@ target_compile_definitions(mixsim_sim
 )
 
 # Phase 1 headless CLI runner
-add_executable(mixsim-cli src/cli/main.cpp)
+add_executable(mixsim-cli
+    src/cli/main.cpp
+    src/cli/tool_dispatch.cpp
+)
 target_link_libraries(mixsim-cli PRIVATE mixsim_sim)
 
 # Existing minimal CLI kept intact for gui/app.py compatibility
@@ -105,6 +114,8 @@ add_executable(mixsim_unit_tests
     tests/unit/test_model_and_netlist.cpp
     tests/unit/test_waveform_math.cpp
     tests/unit/test_convergence_manager.cpp
+    tests/unit/test_workspace_and_symbols.cpp
+    src/cli/tool_dispatch.cpp
 )
 target_link_libraries(mixsim_unit_tests PRIVATE mixsim_sim Catch2::Catch2WithMain)
 target_compile_definitions(mixsim_unit_tests PRIVATE MIXSIM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -113,6 +124,8 @@ add_executable(mixsim_integration_tests
     tests/integration/test_analog_precision.cpp
     tests/integration/test_mixed_signal.cpp
     tests/integration/test_compiled_schematic.cpp
+    tests/integration/test_custom_mixed_signal.cpp
+    tests/integration/test_phase5_hardening.cpp
 )
 target_link_libraries(mixsim_integration_tests PRIVATE mixsim_sim Catch2::Catch2WithMain)
 target_compile_definitions(mixsim_integration_tests PRIVATE MIXSIM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -153,6 +166,11 @@ install(DIRECTORY gui/ DESTINATION gui
     PATTERN "*.pyc" EXCLUDE
 )
 install(DIRECTORY examples/ DESTINATION examples)
+install(DIRECTORY schemas/ DESTINATION schemas)
+install(DIRECTORY tools/ DESTINATION tools
+    PATTERN "__pycache__" EXCLUDE
+    PATTERN "*.pyc" EXCLUDE
+)
 install(FILES
     img/mixsim.png img/mixsim.ico
     img/schematic.png img/schematic.ico

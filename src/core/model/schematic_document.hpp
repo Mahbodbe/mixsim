@@ -32,6 +32,20 @@ enum class PinDirection : uint8_t {
     Inout = 3,
 };
 
+struct BridgeParams {
+    double vil = 0.8;
+    double vih = 2.0;
+    double vol = 0.0;
+    double voh = 3.3;
+    double t_rise = 1e-9;
+    double t_fall = 1e-9;
+    double r_out = 50.0;      // series output resistance (Ohms); 0 disables series resistor
+    double rise_delay = 1e-9; // A2D rise delay (s)
+    double fall_delay = 1e-9; // A2D fall delay (s)
+
+    bool operator==(const BridgeParams&) const = default;
+};
+
 struct Pin {
     std::string id;
     std::string name;
@@ -39,6 +53,7 @@ struct Pin {
     SignalDomain domain = SignalDomain::Analog;
     PinDirection direction = PinDirection::Passive;
     int bit_width = 1;
+    std::optional<BridgeParams> bridge; // optional per-pin A2D/D2A override
 
     bool operator==(const Pin&) const = default;
 };
@@ -64,6 +79,7 @@ struct Component {
     std::string verilog_path; // for VERILOG / d_cosim symbols
     std::map<std::string, std::string> params; // ordered for deterministic serialization
     std::vector<Pin> pins;
+    std::optional<BridgeParams> bridge; // optional per-component A2D/D2A override
 
     bool operator==(const Component&) const = default;
 
@@ -97,6 +113,7 @@ struct PinRef {
     std::string pin_id;
     SignalDomain domain = SignalDomain::Analog;
     PinDirection direction = PinDirection::Passive;
+    int bit_width = 1;
 
     bool operator==(const PinRef&) const = default;
 };
@@ -105,25 +122,12 @@ struct Net {
     std::string id;
     std::string name;
     bool is_ground = false;
+    bool is_power = false;
     bool is_analog = false;
     bool is_digital = false;
     std::vector<PinRef> pins;
 
     bool operator==(const Net&) const = default;
-};
-
-struct BridgeParams {
-    double vil = 0.8;
-    double vih = 2.0;
-    double vol = 0.0;
-    double voh = 3.3;
-    double t_rise = 1e-9;
-    double t_fall = 1e-9;
-    double r_out = 50.0;      // series output resistance (Ohms); 0 disables series resistor
-    double rise_delay = 1e-9; // A2D rise delay (s)
-    double fall_delay = 1e-9; // A2D fall delay (s)
-
-    bool operator==(const BridgeParams&) const = default;
 };
 
 struct SimulationDirective {
@@ -229,6 +233,7 @@ struct SchematicDocument {
     std::vector<SimulationDirective> directives;
     BridgeParams default_bridge{};
     double digital_clock_hz = 0.0; // optional explicit clock rate override
+    std::map<std::string, std::string> waveform_aliases; // optional human-readable node/bus aliases
 
     bool operator==(const SchematicDocument&) const = default;
 
@@ -322,28 +327,6 @@ inline Point point_from_json(const nlohmann::ordered_json& j) {
     return {j.value("x", 0), j.value("y", 0)};
 }
 
-inline nlohmann::ordered_json pin_to_json(const Pin& p) {
-    return {
-        {"id", p.id},
-        {"name", p.name},
-        {"local_pos", point_to_json(p.local_pos)},
-        {"domain", to_string(p.domain)},
-        {"direction", to_string(p.direction)},
-        {"bit_width", p.bit_width},
-    };
-}
-
-inline Pin pin_from_json(const nlohmann::ordered_json& j) {
-    Pin p;
-    p.id = j.value("id", "");
-    p.name = j.value("name", "");
-    if (j.contains("local_pos")) p.local_pos = point_from_json(j.at("local_pos"));
-    p.domain = domain_from_string(j.value("domain", "analog"));
-    p.direction = direction_from_string(j.value("direction", "passive"));
-    p.bit_width = j.value("bit_width", 1);
-    return p;
-}
-
 inline nlohmann::ordered_json bridge_to_json(const BridgeParams& b) {
     return {
         {"vil", b.vil},
@@ -372,6 +355,33 @@ inline BridgeParams bridge_from_json(const nlohmann::ordered_json& j) {
     return b;
 }
 
+inline nlohmann::ordered_json pin_to_json(const Pin& p) {
+    nlohmann::ordered_json j = {
+        {"id", p.id},
+        {"name", p.name},
+        {"local_pos", point_to_json(p.local_pos)},
+        {"domain", to_string(p.domain)},
+        {"direction", to_string(p.direction)},
+        {"bit_width", p.bit_width},
+    };
+    if (p.bridge) j["bridge"] = bridge_to_json(*p.bridge);
+    return j;
+}
+
+inline Pin pin_from_json(const nlohmann::ordered_json& j) {
+    Pin p;
+    p.id = j.value("id", "");
+    p.name = j.value("name", "");
+    if (j.contains("local_pos")) p.local_pos = point_from_json(j.at("local_pos"));
+    p.domain = domain_from_string(j.value("domain", "analog"));
+    p.direction = direction_from_string(j.value("direction", "passive"));
+    p.bit_width = j.value("bit_width", 1);
+    if (j.contains("bridge") && j.at("bridge").is_object()) {
+        p.bridge = bridge_from_json(j.at("bridge"));
+    }
+    return p;
+}
+
 } // namespace detail
 
 inline nlohmann::ordered_json SchematicDocument::to_json() const {
@@ -394,7 +404,7 @@ inline nlohmann::ordered_json SchematicDocument::to_json() const {
         for (const auto& p : c.pins) jpins.push_back(detail::pin_to_json(p));
         ordered_json jparams = ordered_json::object();
         for (const auto& [k, v] : c.params) jparams[k] = v;
-        comps.push_back({
+        ordered_json jcomp = {
             {"id", c.id},
             {"symbol_id", c.symbol_id},
             {"value", c.value},
@@ -406,7 +416,9 @@ inline nlohmann::ordered_json SchematicDocument::to_json() const {
             {"verilog_path", c.verilog_path},
             {"params", std::move(jparams)},
             {"pins", std::move(jpins)},
-        });
+        };
+        if (c.bridge) jcomp["bridge"] = detail::bridge_to_json(*c.bridge);
+        comps.push_back(std::move(jcomp));
     }
 
     ordered_json jwires = ordered_json::array();
@@ -442,7 +454,7 @@ inline nlohmann::ordered_json SchematicDocument::to_json() const {
         });
     }
 
-    return {
+    ordered_json doc_json = {
         {"schema_version", schema_version},
         {"revision", revision},
         {"title", title},
@@ -453,68 +465,88 @@ inline nlohmann::ordered_json SchematicDocument::to_json() const {
         {"default_bridge", detail::bridge_to_json(default_bridge)},
         {"digital_clock_hz", digital_clock_hz},
     };
+    if (!waveform_aliases.empty()) {
+        ordered_json jwa = ordered_json::object();
+        for (const auto& [k, v] : waveform_aliases) jwa[k] = v;
+        doc_json["waveform_aliases"] = std::move(jwa);
+    }
+    return doc_json;
 }
 
 inline SchematicDocument SchematicDocument::from_json(const nlohmann::ordered_json& j) {
+    if (!j.is_object()) {
+        throw std::runtime_error("INVALID_SCHEMA: Schematic JSON root must be an object.");
+    }
     SchematicDocument doc;
     doc.schema_version = j.value("schema_version", kCurrentSchemaVersion);
     doc.revision = j.value("revision", uint64_t{0});
     doc.title = j.value("title", "");
     doc.digital_clock_hz = j.value("digital_clock_hz", 0.0);
-    if (j.contains("default_bridge")) {
+    if (j.contains("default_bridge") && j.at("default_bridge").is_object()) {
         doc.default_bridge = detail::bridge_from_json(j.at("default_bridge"));
     }
 
-    if (j.contains("symbols")) {
+    if (j.contains("symbols") && j.at("symbols").is_array()) {
         for (const auto& js : j.at("symbols")) {
+            if (!js.is_object()) continue;
             Symbol s;
             s.id = js.value("id", "");
             s.name = js.value("name", "");
             s.spice_prefix = js.value("spice_prefix", "");
-            if (js.contains("pins")) {
-                for (const auto& jp : js.at("pins")) s.pins.push_back(detail::pin_from_json(jp));
+            if (js.contains("pins") && js.at("pins").is_array()) {
+                for (const auto& jp : js.at("pins")) {
+                    if (jp.is_object()) s.pins.push_back(detail::pin_from_json(jp));
+                }
             }
             doc.symbols.push_back(std::move(s));
         }
     }
 
-    if (j.contains("components")) {
+    if (j.contains("components") && j.at("components").is_array()) {
         for (const auto& jc : j.at("components")) {
+            if (!jc.is_object()) continue;
             Component c;
             c.id = jc.value("id", "");
             c.symbol_id = jc.value("symbol_id", "");
             c.value = jc.value("value", "");
-            if (jc.contains("position")) c.position = detail::point_from_json(jc.at("position"));
+            if (jc.contains("position") && jc.at("position").is_object()) c.position = detail::point_from_json(jc.at("position"));
             c.rotation_deg = jc.value("rotation_deg", 0);
             c.mirrored = jc.value("mirrored", false);
             c.model_name = jc.value("model_name", "");
             c.model_card = jc.value("model_card", "");
             c.verilog_path = jc.value("verilog_path", "");
-            if (jc.contains("params")) {
+            if (jc.contains("params") && jc.at("params").is_object()) {
                 for (auto it = jc.at("params").begin(); it != jc.at("params").end(); ++it) {
-                    c.params[it.key()] = it.value().get<std::string>();
+                    c.params[it.key()] = it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
                 }
             }
-            if (jc.contains("pins")) {
-                for (const auto& jp : jc.at("pins")) c.pins.push_back(detail::pin_from_json(jp));
+            if (jc.contains("pins") && jc.at("pins").is_array()) {
+                for (const auto& jp : jc.at("pins")) {
+                    if (jp.is_object()) c.pins.push_back(detail::pin_from_json(jp));
+                }
+            }
+            if (jc.contains("bridge") && jc.at("bridge").is_object()) {
+                c.bridge = detail::bridge_from_json(jc.at("bridge"));
             }
             doc.components.push_back(std::move(c));
         }
     }
 
-    if (j.contains("wires")) {
+    if (j.contains("wires") && j.at("wires").is_array()) {
         for (const auto& jw : j.at("wires")) {
+            if (!jw.is_object()) continue;
             Wire w;
             w.id = jw.value("id", "");
-            if (jw.contains("start")) w.start = detail::point_from_json(jw.at("start"));
-            if (jw.contains("end")) w.end = detail::point_from_json(jw.at("end"));
+            if (jw.contains("start") && jw.at("start").is_object()) w.start = detail::point_from_json(jw.at("start"));
+            if (jw.contains("end") && jw.at("end").is_object()) w.end = detail::point_from_json(jw.at("end"));
             w.label = jw.value("label", "");
             doc.wires.push_back(std::move(w));
         }
     }
 
-    if (j.contains("directives")) {
+    if (j.contains("directives") && j.at("directives").is_array()) {
         for (const auto& jd : j.at("directives")) {
+            if (!jd.is_object()) continue;
             SimulationDirective d;
             d.type = detail::directive_type_from_string(jd.value("type", "raw"));
             d.tstep = jd.value("tstep", 0.0);
@@ -534,6 +566,12 @@ inline SchematicDocument SchematicDocument::from_json(const nlohmann::ordered_js
             d.var_expr = jd.value("var_expr", "");
             d.raw_text = jd.value("raw_text", "");
             doc.directives.push_back(std::move(d));
+        }
+    }
+
+    if (j.contains("waveform_aliases") && j.at("waveform_aliases").is_object()) {
+        for (auto it = j.at("waveform_aliases").begin(); it != j.at("waveform_aliases").end(); ++it) {
+            if (it.value().is_string()) doc.waveform_aliases[it.key()] = it.value().get<std::string>();
         }
     }
 

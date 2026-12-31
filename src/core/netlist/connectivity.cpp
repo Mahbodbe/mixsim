@@ -114,7 +114,8 @@ ConnectivityResult extract_connectivity(const SchematicDocument& doc) {
                 DiagnosticSeverity::Error,
                 DiagnosticCode::DuplicateComponentId,
                 "Duplicate component ID: " + comp.id,
-                comp.id, "", ""
+                comp.id, "", "",
+                "Rename one of the duplicate instances so every reference designator is unique."
             });
         }
         const Symbol* sym = doc.find_symbol(comp.symbol_id);
@@ -124,7 +125,8 @@ ConnectivityResult extract_connectivity(const SchematicDocument& doc) {
                 DiagnosticSeverity::Error,
                 DiagnosticCode::UnknownSymbol,
                 "Component '" + comp.id + "' references unknown or pinless symbol '" + comp.symbol_id + "'",
-                comp.id, "", ""
+                comp.id, "", "",
+                "Create or import the symbol in the workspace library or fix symbol_id."
             });
             continue;
         }
@@ -132,7 +134,7 @@ ConnectivityResult extract_connectivity(const SchematicDocument& doc) {
         for (const auto& p : pins) {
             PlacedPin pp;
             pp.pos = comp.pin_world_pos(p);
-            pp.ref = {comp.id, p.id, p.domain, p.direction};
+            pp.ref = {comp.id, p.id, p.domain, p.direction, std::max(1, p.bit_width)};
             pp.is_ground_pin = gnd_comp || p.domain == SignalDomain::Ground;
             if (pp.is_ground_pin) pp.ref.domain = SignalDomain::Ground;
             placed_pins.push_back(std::move(pp));
@@ -285,10 +287,23 @@ ConnectivityResult extract_connectivity(const SchematicDocument& doc) {
         }
 
         net.pins = std::move(g.pins);
+        std::set<int> bus_widths;
         for (const auto& pref : net.pins) {
             if (pref.domain == SignalDomain::Digital) net.is_digital = true;
+            else if (pref.domain == SignalDomain::Power) { net.is_power = true; net.is_analog = true; }
             else net.is_analog = true;
+            bus_widths.insert(std::max(1, pref.bit_width));
             result.pin_to_net[{pref.component_id, pref.pin_id}] = net.name;
+        }
+        if (bus_widths.size() > 1 && *bus_widths.rbegin() > 1) {
+            const auto& first = net.pins.front();
+            result.diagnostics.push_back({
+                DiagnosticSeverity::Error,
+                DiagnosticCode::BusWidthMismatch,
+                "Incompatible bus widths connected on net '" + net.name + "'",
+                first.component_id, first.pin_id, net.name,
+                "Ensure all connected pins on a bus net share the same bit width."
+            });
         }
 
         result.nets.push_back(std::move(net));

@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <regex>
 #include <sstream>
+#include <thread>
 
 #ifdef _WIN32
 #include <stdlib.h>
@@ -402,7 +404,66 @@ SimResult NgspiceDriver::run_single_attempt(const std::string& netlist,
 
     int rc = ngSpice_Circ(c_lines.data());
     if (rc == 0 && !auto_control && !exit_requested_.load()) {
-        rc = ngSpice_Command(const_cast<char*>("run"));
+        const bool use_watchdog = (opts.timeout_seconds > 0.0 && std::isfinite(opts.timeout_seconds)) ||
+                                  (opts.cancel_flag != nullptr);
+        if (!use_watchdog) {
+            rc = ngSpice_Command(const_cast<char*>("run"));
+        } else if (opts.cancel_flag && opts.cancel_flag->load()) {
+            fatal_error_ = "Simulation cancelled.";
+            rc = -1;
+        } else {
+            // In libngspice, cb_bg_running(bool) is historically inverted:
+            // false = thread started/running, true = thread finished/stopped.
+            bg_done_.store(false);
+            bg_running_.store(false);
+            rc = ngSpice_Command(const_cast<char*>("bg_run"));
+            if (rc == 0) {
+                const auto start = std::chrono::steady_clock::now();
+                const auto deadline = (opts.timeout_seconds > 0.0 && std::isfinite(opts.timeout_seconds))
+                    ? start + std::chrono::duration<double>(opts.timeout_seconds)
+                    : std::chrono::steady_clock::time_point::max();
+                bool halted = false;
+                while (!bg_done_.load()) {
+                    if (opts.cancel_flag && opts.cancel_flag->load()) {
+                        ngSpice_Command(const_cast<char*>("bg_halt"));
+                        fatal_error_ = "Simulation cancelled.";
+                        rc = -1;
+                        halted = true;
+                        break;
+                    }
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        ngSpice_Command(const_cast<char*>("bg_halt"));
+                        fatal_error_ = "Simulation timed out after " +
+                                       std::to_string(opts.timeout_seconds) + "s.";
+                        rc = -1;
+                        halted = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (halted) {
+                    const auto settle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    while (!bg_done_.load() && std::chrono::steady_clock::now() < settle_deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            } else {
+                bg_done_.store(true);
+            }
+        }
+    }
+
+    // ngspice-45.2 emits an extra leading DC operating point with v-sweep/i-sweep = 0.0
+    // before the actual sweep start value. Drop it when it breaks sweep monotonicity.
+    if (rc == 0 && active_store_) {
+        if (const auto* s = active_store_->scale_trace();
+            s && (s->name == "v-sweep" || s->name == "i-sweep") && s->size() >= 3 && s->real[0] == 0.0) {
+            const bool asc_broken = (s->real[1] < s->real[2]) && (s->real[0] > s->real[1]);
+            const bool desc_broken = (s->real[1] > s->real[2]) && (s->real[0] < s->real[1]);
+            if (asc_broken || desc_broken) {
+                active_store_->drop_first_analog_sample();
+            }
+        }
     }
 
 #ifdef XSPICE
@@ -625,9 +686,11 @@ int NgspiceDriver::cb_send_data(void* vecs_ptr, int num, int /*ident*/, void* us
     return 0;
 }
 
-int NgspiceDriver::cb_bg_running(bool running, int /*ident*/, void* user) {
+int NgspiceDriver::cb_bg_running(bool not_running, int /*ident*/, void* user) {
     if (!user) return 0;
-    static_cast<NgspiceDriver*>(user)->bg_running_.store(running);
+    auto* self = static_cast<NgspiceDriver*>(user);
+    self->bg_running_.store(!not_running);
+    if (not_running) self->bg_done_.store(true);
     return 0;
 }
 

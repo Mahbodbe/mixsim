@@ -1,0 +1,1321 @@
+{
+  "schema_version": 2,
+  "tools": [
+    {
+      "name": "tools.list",
+      "description": "List available MixSim headless tools and JSON schemas.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "workspace.create",
+      "description": "Create a v2 MixSim workspace.",
+      "required_args": [
+        "path",
+        "name"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Directory path"
+          },
+          "name": {
+            "type": "string",
+            "description": "Workspace name"
+          }
+        },
+        "required": [
+          "path",
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "workspace.open",
+      "description": "Open a v2 or legacy v1 MixSim workspace.",
+      "required_args": [
+        "path"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace directory or manifest path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "workspace.inspect",
+      "description": "Inspect workspace configuration and paths.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          }
+        }
+      }
+    },
+    {
+      "name": "workspace.list_assets",
+      "description": "List workspace symbols, models, schematics, and runs.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          }
+        }
+      }
+    },
+    {
+      "name": "workspace.update_settings",
+      "description": "Update workspace simulation/bridge settings.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "name": {
+            "type": "string",
+            "description": "Name"
+          },
+          "active_schematic": {
+            "type": "string",
+            "description": "Active schematic relative path"
+          },
+          "default_sim": {
+            "type": "object",
+            "description": "Sim defaults"
+          },
+          "default_bridge": {
+            "type": "object",
+            "description": "Bridge defaults"
+          }
+        }
+      }
+    },
+    {
+      "name": "workspace.validate",
+      "description": "Validate workspace manifest, symbols, and model paths.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          }
+        }
+      }
+    },
+    {
+      "name": "symbol.list",
+      "description": "List built-in and workspace symbols.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "include_builtins": {
+            "type": "boolean",
+            "description": "Include built-in symbols"
+          }
+        }
+      }
+    },
+    {
+      "name": "symbol.get",
+      "description": "Fetch a symbol definition by ID.",
+      "required_args": [
+        "id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "id": {
+            "type": "string",
+            "description": "Symbol ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "symbol.create",
+      "description": "Validate and create a workspace symbol.",
+      "required_args": [
+        "symbol"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "symbol": {
+            "type": "object",
+            "description": "SymbolDefinition JSON"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Overwrite if exists"
+          }
+        },
+        "required": [
+          "symbol"
+        ]
+      }
+    },
+    {
+      "name": "symbol.update",
+      "description": "Validate and update an existing workspace symbol.",
+      "required_args": [
+        "symbol"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "symbol": {
+            "type": "object",
+            "description": "SymbolDefinition JSON"
+          }
+        },
+        "required": [
+          "symbol"
+        ]
+      }
+    },
+    {
+      "name": "symbol.delete",
+      "description": "Delete a workspace symbol by ID.",
+      "required_args": [
+        "id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "id": {
+            "type": "string",
+            "description": "Symbol ID"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "symbol.validate",
+      "description": "Validate a symbol definition without saving.",
+      "required_args": [
+        "symbol"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "object",
+            "description": "SymbolDefinition JSON"
+          }
+        },
+        "required": [
+          "symbol"
+        ]
+      }
+    },
+    {
+      "name": "model.import_spice",
+      "description": "Copy a SPICE model/subckt file into workspace models/spice/.",
+      "required_args": [
+        "src"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "src": {
+            "type": "string",
+            "description": "Source file path"
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional target filename"
+          }
+        },
+        "required": [
+          "src"
+        ]
+      }
+    },
+    {
+      "name": "model.import_verilog",
+      "description": "Copy a Verilog/SV file into workspace models/verilog/.",
+      "required_args": [
+        "src"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "src": {
+            "type": "string",
+            "description": "Source file path"
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional target filename"
+          }
+        },
+        "required": [
+          "src"
+        ]
+      }
+    },
+    {
+      "name": "model.inspect_spice_subckt",
+      "description": "Parse SPICE .subckt/.model definitions and ports.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "SPICE file"
+          },
+          "text": {
+            "type": "string",
+            "description": "Inline SPICE text"
+          }
+        }
+      }
+    },
+    {
+      "name": "model.inspect_verilog_ports",
+      "description": "Inspect Verilog module ports and parameters via Verilator.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "Verilog/SV file"
+          },
+          "files": {
+            "type": "array",
+            "description": "List of Verilog/SV files"
+          },
+          "top_module": {
+            "type": "string",
+            "description": "Top module"
+          },
+          "include_dirs": {
+            "type": "array",
+            "description": "Include directories"
+          }
+        }
+      }
+    },
+    {
+      "name": "schematic.create",
+      "description": "Create a schematic JSON file.",
+      "required_args": [
+        "path"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "title": {
+            "type": "string",
+            "description": "Title"
+          },
+          "directives": {
+            "type": "array",
+            "description": "Simulation directives"
+          },
+          "default_bridge": {
+            "type": "object",
+            "description": "Default A2D/D2A bridge"
+          },
+          "digital_clock_hz": {
+            "type": "number",
+            "description": "Digital clock Hz"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Overwrite existing"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Validate without writing"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "schematic.get",
+      "description": "Load and return a schematic document JSON.",
+      "required_args": [
+        "path"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "schematic.place_instance",
+      "description": "Place a component instance on a schematic.",
+      "required_args": [
+        "path",
+        "symbol_id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "symbol_id": {
+            "type": "string",
+            "description": "Symbol ID"
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional ref designator"
+          },
+          "value": {
+            "type": "string",
+            "description": "Component value"
+          },
+          "position": {
+            "type": "object",
+            "description": "{x, y}"
+          },
+          "rotation_deg": {
+            "type": "integer",
+            "description": "0, 90, 180, 270"
+          },
+          "mirrored": {
+            "type": "boolean",
+            "description": "Mirror X"
+          },
+          "model_name": {
+            "type": "string",
+            "description": "SPICE model name"
+          },
+          "model_card": {
+            "type": "string",
+            "description": "Inline .model card"
+          },
+          "verilog_path": {
+            "type": "string",
+            "description": "Legacy Verilog path"
+          },
+          "params": {
+            "type": "object",
+            "description": "Instance params"
+          },
+          "bridge": {
+            "type": "object",
+            "description": "Bridge override"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "symbol_id"
+        ]
+      }
+    },
+    {
+      "name": "schematic.move_instance",
+      "description": "Move/rotate/mirror a component instance.",
+      "required_args": [
+        "path",
+        "id",
+        "position"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "id": {
+            "type": "string",
+            "description": "Instance ID"
+          },
+          "position": {
+            "type": "object",
+            "description": "{x, y}"
+          },
+          "rotation_deg": {
+            "type": "integer",
+            "description": "Rotation degrees"
+          },
+          "mirrored": {
+            "type": "boolean",
+            "description": "Mirrored"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "id",
+          "position"
+        ]
+      }
+    },
+    {
+      "name": "schematic.delete_instance",
+      "description": "Delete a component instance.",
+      "required_args": [
+        "path",
+        "id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "id": {
+            "type": "string",
+            "description": "Instance ID"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "schematic.update_properties",
+      "description": "Update component value, model, params, or bridge override.",
+      "required_args": [
+        "path",
+        "id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "id": {
+            "type": "string",
+            "description": "Instance ID"
+          },
+          "value": {
+            "type": "string",
+            "description": "Value"
+          },
+          "model_name": {
+            "type": "string",
+            "description": "Model name"
+          },
+          "model_card": {
+            "type": "string",
+            "description": "Inline model card"
+          },
+          "verilog_path": {
+            "type": "string",
+            "description": "Verilog path"
+          },
+          "params": {
+            "type": "object",
+            "description": "Parameter updates"
+          },
+          "replace_params": {
+            "type": "boolean",
+            "description": "Replace all params"
+          },
+          "bridge": {
+            "type": "object",
+            "description": "Bridge override"
+          },
+          "clear_bridge": {
+            "type": "boolean",
+            "description": "Clear bridge override"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "schematic.connect_pins",
+      "description": "Auto-route orthogonal Manhattan wire(s) between two pins.",
+      "required_args": [
+        "path",
+        "from_id",
+        "from_pin",
+        "to_id",
+        "to_pin"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "from_id": {
+            "type": "string",
+            "description": "Source instance ID"
+          },
+          "from_pin": {
+            "type": "string",
+            "description": "Source pin ID/name"
+          },
+          "to_id": {
+            "type": "string",
+            "description": "Target instance ID"
+          },
+          "to_pin": {
+            "type": "string",
+            "description": "Target pin ID/name"
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional net label"
+          },
+          "route_style": {
+            "type": "string",
+            "description": "hv or vh"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "from_id",
+          "from_pin",
+          "to_id",
+          "to_pin"
+        ]
+      }
+    },
+    {
+      "name": "schematic.add_wire",
+      "description": "Add a wire segment between grid points.",
+      "required_args": [
+        "path",
+        "start",
+        "end"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "start": {
+            "type": "object",
+            "description": "{x, y}"
+          },
+          "end": {
+            "type": "object",
+            "description": "{x, y}"
+          },
+          "id": {
+            "type": "string",
+            "description": "Optional wire ID"
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional net label"
+          },
+          "orthogonal": {
+            "type": "boolean",
+            "description": "Split diagonal into Manhattan segments"
+          },
+          "route_style": {
+            "type": "string",
+            "description": "hv or vh"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "start",
+          "end"
+        ]
+      }
+    },
+    {
+      "name": "schematic.delete_wire",
+      "description": "Delete a wire segment by ID.",
+      "required_args": [
+        "path",
+        "id"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "id": {
+            "type": "string",
+            "description": "Wire ID"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "schematic.label_net",
+      "description": "Set or clear a net label on a wire or attached pin.",
+      "required_args": [
+        "path",
+        "label"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "wire_id": {
+            "type": "string",
+            "description": "Wire ID"
+          },
+          "component_id": {
+            "type": "string",
+            "description": "Component ID"
+          },
+          "pin_id": {
+            "type": "string",
+            "description": "Pin ID"
+          },
+          "label": {
+            "type": "string",
+            "description": "Net label"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Dry run"
+          }
+        },
+        "required": [
+          "path",
+          "label"
+        ]
+      }
+    },
+    {
+      "name": "schematic.run_erc",
+      "description": "Run electrical rules check (ERC) on a schematic.",
+      "required_args": [
+        "path"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "schematic.export_netlist",
+      "description": "Compile schematic to SPICE/XSPICE netlist.",
+      "required_args": [
+        "path"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "out_path": {
+            "type": "string",
+            "description": "Optional output .cir path"
+          },
+          "compile_verilog": {
+            "type": "boolean",
+            "description": "Compile Verilator d_cosim library"
+          },
+          "timing": {
+            "type": "boolean",
+            "description": "Enable Verilator --timing"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "name": "schematic.apply_batch",
+      "description": "Atomically apply multiple schematic operations in one transaction.",
+      "required_args": [
+        "path",
+        "ops"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "path": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "ops": {
+            "type": "array",
+            "description": "List of {op, ...} operations"
+          },
+          "run_erc": {
+            "type": "boolean",
+            "description": "Run ERC on final document"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Validate without writing"
+          }
+        },
+        "required": [
+          "path",
+          "ops"
+        ]
+      }
+    },
+    {
+      "name": "sim.compile",
+      "description": "Compile schematic and Verilator d_cosim blocks without running ngspice.",
+      "required_args": [
+        "schematic"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "schematic": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "work_dir": {
+            "type": "string",
+            "description": "Build cache dir"
+          },
+          "timing": {
+            "type": "boolean",
+            "description": "Enable --timing"
+          },
+          "out_netlist": {
+            "type": "string",
+            "description": "Optional output netlist path"
+          }
+        },
+        "required": [
+          "schematic"
+        ]
+      }
+    },
+    {
+      "name": "sim.run",
+      "description": "Compile and simulate a schematic or netlist and save MXSW waveform store.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "schematic": {
+            "type": "string",
+            "description": "Schematic path"
+          },
+          "netlist": {
+            "type": "string",
+            "description": "SPICE netlist path"
+          },
+          "verilog": {
+            "type": "string",
+            "description": "Standalone Verilog path"
+          },
+          "out": {
+            "type": "string",
+            "description": "Output MXSW .bin/.mxsw path"
+          },
+          "work_dir": {
+            "type": "string",
+            "description": "Build cache dir"
+          },
+          "preset": {
+            "type": "string",
+            "description": "Convergence preset name"
+          },
+          "no_fallback": {
+            "type": "boolean",
+            "description": "Disable auto fallback"
+          },
+          "timing": {
+            "type": "boolean",
+            "description": "Enable --timing"
+          },
+          "max_dt": {
+            "type": "number",
+            "description": "Max timestep seconds"
+          },
+          "clk_hz": {
+            "type": "number",
+            "description": "Digital clock Hz"
+          }
+        }
+      }
+    },
+    {
+      "name": "sim.status",
+      "description": "Return active/latest simulation status and metrics.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "sim.cancel",
+      "description": "Request cancellation of an active simulation.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "waveform.list_signals",
+      "description": "List analog traces, digital tracks, aliases, and buses in an MXSW file.",
+      "required_args": [
+        "file"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "MXSW .bin/.mxsw path"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "waveform.query",
+      "description": "Query time-windowed decimated analog traces and digital events.",
+      "required_args": [
+        "file"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "MXSW file path"
+          },
+          "signals": {
+            "type": "array",
+            "description": "Signal names or aliases"
+          },
+          "t_start": {
+            "type": "number",
+            "description": "Window start"
+          },
+          "t_end": {
+            "type": "number",
+            "description": "Window end"
+          },
+          "max_points": {
+            "type": "integer",
+            "description": "Max decimation buckets"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "waveform.measure",
+      "description": "Measure RMS, mean, min/max, rise/fall, freq, duty, delay, THD, FFT, Bode, or math expression.",
+      "required_args": [
+        "file"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "MXSW file path"
+          },
+          "signal": {
+            "type": "string",
+            "description": "Signal name or alias"
+          },
+          "expression": {
+            "type": "string",
+            "description": "Math expression"
+          },
+          "t_start": {
+            "type": "number",
+            "description": "Window start"
+          },
+          "t_end": {
+            "type": "number",
+            "description": "Window end"
+          },
+          "threshold": {
+            "type": "number",
+            "description": "Logic/edge threshold"
+          },
+          "delay_to": {
+            "type": "string",
+            "description": "Second signal for delay"
+          },
+          "delay_threshold": {
+            "type": "number",
+            "description": "Threshold for second signal"
+          },
+          "n_fft": {
+            "type": "integer",
+            "description": "FFT length"
+          },
+          "max_harmonic": {
+            "type": "integer",
+            "description": "Max THD harmonic"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      }
+    },
+    {
+      "name": "diagnostics.explain_error",
+      "description": "Explain a MixSim/ngspice error code or log with suggested fixes.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "code": {
+            "type": "string",
+            "description": "ERC error code"
+          },
+          "error": {
+            "type": "string",
+            "description": "Error message"
+          },
+          "log": {
+            "type": "string",
+            "description": "Simulation log"
+          },
+          "schematic": {
+            "type": "string",
+            "description": "Optional schematic path for target matching"
+          }
+        }
+      }
+    },
+    {
+      "name": "ui.get_state",
+      "description": "Read live attached GUI state snapshot from workspace IPC.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          }
+        }
+      }
+    },
+    {
+      "name": "ui.open_view",
+      "description": "Request the attached GUI to open a view (workspace/schematic/symbol/waveform/verilog).",
+      "required_args": [
+        "view"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "view": {
+            "type": "string",
+            "description": "View kind"
+          },
+          "path": {
+            "type": "string",
+            "description": "Asset path"
+          }
+        },
+        "required": [
+          "view"
+        ]
+      }
+    },
+    {
+      "name": "ui.highlight_items",
+      "description": "Highlight components/nets in the attached GUI schematic editor.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "components": {
+            "type": "array",
+            "description": "Component IDs"
+          },
+          "nets": {
+            "type": "array",
+            "description": "Net names"
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "Clear highlights"
+          }
+        }
+      }
+    },
+    {
+      "name": "ui.plot_signals",
+      "description": "Open/plot specified signals in the attached GUI waveform viewer.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "file": {
+            "type": "string",
+            "description": "Waveform file"
+          },
+          "signals": {
+            "type": "array",
+            "description": "Signal names/aliases"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Replace visible traces"
+          }
+        }
+      }
+    },
+    {
+      "name": "ui.zoom_time_range",
+      "description": "Zoom the attached GUI waveform viewer to a time range or fit all.",
+      "required_args": [],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "workspace": {
+            "type": "string",
+            "description": "Workspace directory"
+          },
+          "t_start": {
+            "type": "number",
+            "description": "Start time"
+          },
+          "t_end": {
+            "type": "number",
+            "description": "End time"
+          },
+          "fit_all": {
+            "type": "boolean",
+            "description": "Fit full range"
+          }
+        }
+      }
+    }
+  ]
+}

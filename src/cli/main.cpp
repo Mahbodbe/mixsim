@@ -1,7 +1,10 @@
+#include "cli/tool_dispatch.hpp"
 #include "core/model/schematic_document.hpp"
 #include "core/netlist/netlist_compiler.hpp"
+#include "core/workspace/workspace.hpp"
 #include "sim/data_store/waveform_store.hpp"
 #include "sim/ngspice_driver/ngspice_driver.hpp"
+#include "sim/verilator_driver/multi_block_wrapper.hpp"
 #include "sim/verilator_driver/verilator_driver.hpp"
 
 #include <algorithm>
@@ -19,9 +22,12 @@ namespace {
 void print_usage(const char* argv0) {
     std::cerr << "Usage: " << argv0
               << " (--netlist <file.cir> | --schematic <file.json>) [--verilog <ctrl.v>] [--timing]"
-              << " [--max-dt <sec>] [--clk-hz <hz>] [--work-dir <dir>]"
-              << " [--preset <name>] [--no-fallback]"
-              << " [--dump-netlist <out.cir>] [--compile-only] [--out <result.bin>]\n";
+              << " [--max-dt <sec>] [--clk-hz <hz>] [--work-dir <dir>] [--workspace <dir>]"
+              << " [--preset <name>] [--no-fallback] [--json]"
+              << " [--dump-netlist <out.cir>] [--compile-only] [--out <result.bin>]\n"
+              << "       " << argv0 << " tools-list\n"
+              << "       " << argv0 << " tool --name <cmd> [--workspace <dir>] [--args <json> | --args-file <path>] [--dry-run]\n"
+              << "       " << argv0 << " serve-stdio [--workspace <dir>]\n";
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -105,16 +111,81 @@ const char* diag_code_str(mixsim::core::DiagnosticCode c) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "tools-list") {
+        std::cout << mixsim::cli::dispatch_tool("tools.list").dump(2) << "\n";
+        return 0;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "serve-stdio") {
+        std::string ws_dir;
+        for (int i = 2; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--workspace" && i + 1 < argc) ws_dir = argv[++i];
+            else if (arg == "--help" || arg == "-h") {
+                print_usage(argv[0]);
+                return 0;
+            } else {
+                std::cerr << "Unknown serve-stdio argument: " << arg << "\n";
+                return 2;
+            }
+        }
+        return mixsim::cli::run_stdio_server(ws_dir);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "tool") {
+        std::string tool_name;
+        std::string ws_dir;
+        std::string args_json = "{}";
+        bool dry_run = false;
+        try {
+            for (int i = 2; i < argc; ++i) {
+                std::string arg = argv[i];
+                auto need_val = [&](const char* flag) -> std::string {
+                    if (i + 1 >= argc) throw std::runtime_error(std::string("Missing value for ") + flag);
+                    return argv[++i];
+                };
+                if (arg == "--name") tool_name = need_val("--name");
+                else if (arg == "--workspace") ws_dir = need_val("--workspace");
+                else if (arg == "--args") args_json = need_val("--args");
+                else if (arg == "--args-file") args_json = read_text(need_val("--args-file"));
+                else if (arg == "--dry-run") dry_run = true;
+                else if (arg == "--help" || arg == "-h") {
+                    print_usage(argv[0]);
+                    return 0;
+                } else {
+                    throw std::runtime_error("Unknown tool argument: " + arg);
+                }
+            }
+            if (tool_name.empty()) {
+                throw std::runtime_error("Missing required --name <cmd> for 'tool' subcommand.");
+            }
+            auto args = nlohmann::ordered_json::parse(args_json);
+            auto envelope = mixsim::cli::dispatch_tool(tool_name, args, ws_dir, dry_run);
+            std::cout << envelope.dump(2) << "\n";
+            return envelope.value("ok", false) ? 0 : 1;
+        } catch (const std::exception& ex) {
+            nlohmann::ordered_json err = {
+                {"ok", false},
+                {"command", tool_name.empty() ? "tool" : tool_name},
+                {"data", nlohmann::ordered_json::object()},
+                {"warnings", nlohmann::ordered_json::array()},
+                {"errors", nlohmann::ordered_json::array({{{"code", "INVALID_SCHEMA"}, {"message", ex.what()}}})},
+            };
+            std::cout << err.dump(2) << "\n";
+            return 1;
+        }
+    }
+
     std::string netlist_path;
     std::string schematic_path;
     std::string verilog_path;
     std::string out_path;
     std::string dump_netlist_path;
     std::string work_dir;
+    std::string workspace_dir;
     std::string preset_name;
     bool enable_timing = false;
     bool compile_only = false;
     bool no_fallback = false;
+    bool json_output = false;
     double max_dt = 0.0;
     double clk_hz = 0.0;
 
@@ -130,8 +201,10 @@ int main(int argc, char** argv) {
         else if (arg == "--out") out_path = need_val("--out");
         else if (arg == "--dump-netlist") dump_netlist_path = need_val("--dump-netlist");
         else if (arg == "--work-dir") work_dir = need_val("--work-dir");
+        else if (arg == "--workspace") workspace_dir = need_val("--workspace");
         else if (arg == "--preset") preset_name = need_val("--preset");
         else if (arg == "--no-fallback") no_fallback = true;
+        else if (arg == "--json") json_output = true;
         else if (arg == "--timing") enable_timing = true;
         else if (arg == "--compile-only") compile_only = true;
         else if (arg == "--max-dt") max_dt = std::stod(need_val("--max-dt"));
@@ -155,7 +228,9 @@ int main(int argc, char** argv) {
     try {
         const std::string input_path = !schematic_path.empty() ? schematic_path : netlist_path;
         const std::filesystem::path input_dir = std::filesystem::path(input_path).parent_path();
-        const std::string effective_work_dir = work_dir.empty() ? input_dir.string() : work_dir;
+        const std::string effective_work_dir = work_dir.empty()
+            ? (workspace_dir.empty() ? input_dir.string() : workspace_dir)
+            : work_dir;
 
         mixsim::sim::SimOptions opts;
         opts.max_timestep = max_dt;
@@ -171,43 +246,72 @@ int main(int argc, char** argv) {
             loaded_doc = mixsim::core::SchematicDocument::from_json_string(read_text(schematic_path));
             auto& doc = loaded_doc;
             mixsim::core::CompileOptions copts;
+            copts.base_dir = input_dir.string();
 
-            // Pre-compile any Verilog/d_cosim components referenced in the schematic.
-            mixsim::sim::VerilatorDriver vdrv;
-            for (const auto& comp : doc.components) {
-                if (comp.verilog_path.empty()) continue;
-                std::filesystem::path vp(comp.verilog_path);
-                if (vp.is_relative() && !input_dir.empty()) vp = input_dir / vp;
-                if (!std::filesystem::exists(vp)) {
-                    std::cerr << "[ERROR] [MISSING_VERILOG_PATH] comp=" << comp.id
-                              << " msg=Verilog file not found: " << vp.string() << "\n";
-                    return 1;
+            mixsim::core::Workspace ws;
+            if (!workspace_dir.empty()) {
+                ws = mixsim::core::Workspace::open(workspace_dir);
+                copts.workspace = &ws;
+                if (!no_fallback && preset_name.empty()) {
+                    preset_name = ws.config().default_sim.preset == "default" ? "" : ws.config().default_sim.preset;
                 }
-                mixsim::sim::VerilatorCompileOptions vopts;
-                vopts.enable_timing = enable_timing;
-                vopts.out_dir = (std::filesystem::path(effective_work_dir) / ("verilator_" + comp.id)).string();
-                auto compiled = vdrv.compile(vp.string(), vopts);
-                copts.compiled_verilog_paths[comp.id] = compiled.d_cosim_path;
-                copts.compiled_verilog_paths[comp.verilog_path] = compiled.d_cosim_path;
-                std::cout << "Compiled Verilog [" << comp.id << "]: " << compiled.module_name
-                          << " -> " << compiled.library_path << "\n";
             }
 
             compiled_net = mixsim::core::compile_netlist(doc, copts);
             auto& net = compiled_net;
             have_schematic = true;
             for (const auto& d : net.diagnostics) {
-                std::cerr << "[" << diag_severity_str(d.severity) << "] [" << diag_code_str(d.code) << "]";
+                std::cerr << "[" << diag_severity_str(d.severity) << "] [" << d.code_string() << "]";
                 if (!d.component_id.empty()) std::cerr << " comp=" << d.component_id;
                 if (!d.pin_id.empty()) std::cerr << " pin=" << d.pin_id;
                 if (!d.net_name.empty()) std::cerr << " net=" << d.net_name;
-                std::cerr << " msg=" << d.message << "\n";
+                std::cerr << " msg=" << d.message;
+                if (!d.suggestion.empty()) std::cerr << " sug=" << d.suggestion;
+                std::cerr << "\n";
             }
             if (!net.ok) {
                 std::cerr << "Netlist compilation failed.\n";
                 return 1;
             }
             netlist_text = net.spice_text;
+
+            if (net.uses_merged_verilog) {
+                mixsim::sim::MultiBlockCompileOptions mbopts;
+                mbopts.enable_timing = enable_timing;
+                mbopts.cache_dir = (std::filesystem::path(effective_work_dir) / "dcosim_cache").string();
+                auto mb = mixsim::sim::compile_multi_block_digital(net.digital_instances, mbopts);
+                if (!mb.ok) {
+                    std::cerr << "[ERROR] [SIM_ERROR] msg=" << mb.error_message << "\n";
+                    return 1;
+                }
+                netlist_text = mixsim::sim::bind_multi_block_d_cosim(netlist_text, mb);
+                for (const auto& [k, v] : mb.signal_aliases) net.waveform_aliases[k] = v;
+                for (const auto& [k, v] : mb.bus_metadata) net.bus_metadata[k] = v;
+                std::cout << "Compiled multi-block Verilog (" << net.digital_instances.size()
+                          << " instance(s), cache=" << (mb.cache_hit ? "hit" : "miss")
+                          << ") -> " << mb.library_path << "\n";
+            } else {
+                // Legacy single-component Verilog pre-compilation.
+                mixsim::sim::VerilatorDriver vdrv;
+                for (const auto& comp : doc.components) {
+                    if (comp.verilog_path.empty()) continue;
+                    std::filesystem::path vp(comp.verilog_path);
+                    if (vp.is_relative() && !input_dir.empty()) vp = input_dir / vp;
+                    if (!std::filesystem::exists(vp)) {
+                        std::cerr << "[ERROR] [MISSING_MODEL_FILE] comp=" << comp.id
+                                  << " msg=Verilog file not found: " << vp.string() << "\n";
+                        return 1;
+                    }
+                    mixsim::sim::VerilatorCompileOptions vopts;
+                    vopts.enable_timing = enable_timing;
+                    vopts.out_dir = (std::filesystem::path(effective_work_dir) / ("verilator_" + comp.id)).string();
+                    auto compiled = vdrv.compile(vp.string(), vopts);
+                    netlist_text = mixsim::sim::VerilatorDriver::bind_d_cosim_path(netlist_text, compiled);
+                    std::cout << "Compiled Verilog [" << comp.id << "]: " << compiled.module_name
+                              << " -> " << compiled.library_path << "\n";
+                }
+            }
+
             std::cout << "Compiled schematic: " << net.nets.size() << " nets, "
                       << net.bridges.size() << " bridges";
             if (net.computed_tmax > 0.0) std::cout << ", tmax=" << net.computed_tmax;
@@ -253,15 +357,31 @@ int main(int argc, char** argv) {
         };
         auto res = ndrv.run_netlist_text(netlist_text, store, opts);
 
-        std::cout << "Simulation " << (res.ok ? "OK" : "FAILED")
-                  << " | plot=" << (res.plot_name.empty() ? "-" : res.plot_name)
-                  << " | preset=" << (ndrv.last_preset_used().empty() ? "-" : ndrv.last_preset_used())
-                  << " | attempts=" << ndrv.convergence_attempts()
-                  << " | analog_pts=" << res.analog_points
-                  << " | traces=" << store.analog_traces().size()
-                  << " | digital_tracks=" << store.digital_tracks().size()
-                  << " | digital_events=" << res.digital_events
-                  << " | elapsed=" << res.elapsed_seconds << "s\n";
+        if (json_output) {
+            nlohmann::ordered_json j = {
+                {"ok", res.ok},
+                {"plot", res.plot_name},
+                {"preset", ndrv.last_preset_used()},
+                {"attempts", ndrv.convergence_attempts()},
+                {"analog_pts", res.analog_points},
+                {"traces", store.analog_traces().size()},
+                {"digital_tracks", store.digital_tracks().size()},
+                {"digital_events", res.digital_events},
+                {"elapsed_seconds", res.elapsed_seconds},
+                {"error_message", res.error_message},
+            };
+            std::cout << j.dump(2) << "\n";
+        } else {
+            std::cout << "Simulation " << (res.ok ? "OK" : "FAILED")
+                      << " | plot=" << (res.plot_name.empty() ? "-" : res.plot_name)
+                      << " | preset=" << (ndrv.last_preset_used().empty() ? "-" : ndrv.last_preset_used())
+                      << " | attempts=" << ndrv.convergence_attempts()
+                      << " | analog_pts=" << res.analog_points
+                      << " | traces=" << store.analog_traces().size()
+                      << " | digital_tracks=" << store.digital_tracks().size()
+                      << " | digital_events=" << res.digital_events
+                      << " | elapsed=" << res.elapsed_seconds << "s\n";
+        }
 
         if (!res.ok) {
             if (have_schematic) {
@@ -274,6 +394,30 @@ int main(int argc, char** argv) {
         }
 
         if (!out_path.empty()) {
+            if (have_schematic) {
+                for (const auto& [raw, alias] : compiled_net.waveform_aliases) {
+                    store.set_alias(raw, alias);
+                }
+                for (const auto& [bus, bits] : compiled_net.bus_metadata) {
+                    store.set_bus(bus, bits);
+                }
+                for (const auto& w : loaded_doc.wires) {
+                    if (!w.label.empty()) {
+                        store.add_user_label(w.label);
+                    }
+                }
+                for (const auto& d : loaded_doc.directives) {
+                    if (d.type == mixsim::core::SimulationDirective::Type::Tran) {
+                        store.set_analysis_mode("tran"); break;
+                    } else if (d.type == mixsim::core::SimulationDirective::Type::Ac) {
+                        store.set_analysis_mode("ac"); break;
+                    } else if (d.type == mixsim::core::SimulationDirective::Type::Dc) {
+                        store.set_analysis_mode("dc"); break;
+                    } else if (d.type == mixsim::core::SimulationDirective::Type::Op) {
+                        store.set_analysis_mode("op"); break;
+                    }
+                }
+            }
             store.save_binary(out_path);
             std::cout << "Saved waveform store: " << out_path << "\n";
         }

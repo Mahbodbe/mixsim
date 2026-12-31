@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "id": "ws:rtl:bit_inv",
+  "name": "Digital Inverter",
+  "category": "rtl",
+  "description": "Single-bit behavioral Verilog inverter.",
+  "tags": ["verilog", "inverter", "digital"],
+  "ref_prefix": "U",
+  "domain": "digital",
+  "backend": "verilator_dcosim",
+  "origin": { "x": 0, "y": 0 },
+  "bbox": { "x": -30, "y": -20, "w": 60, "h": 40 },
+  "allow_rotate": true,
+  "allow_mirror": false,
+  "primitives": [
+    {
+      "type": "polygon",
+      "points": [
+        { "x": -20, "y": -15 },
+        { "x": -20, "y": 15 },
+        { "x": 14, "y": 0 }
+      ],
+      "stroke_width": 2.0,
+      "stroke_style": "solid",
+      "color_role": "body",
+      "fill": "none"
+    },
+    { "type": "circle", "x": 17, "y": 0, "r": 3, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "body", "fill": "none" },
+    { "type": "line", "x1": -30, "y1": 0, "x2": -20, "y2": 0, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 20, "y1": 0, "x2": 30, "y2": 0, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" }
+  ],
+  "pins": [
+    { "id": "a", "name": "a", "x": -30, "y": 0, "orientation": "left", "direction": "input", "domain": "digital", "width": 1, "msb": 0, "lsb": 0, "show_name": false, "show_pin_number": false },
+    { "id": "y", "name": "y", "x": 30, "y": 0, "orientation": "right", "direction": "output", "domain": "digital", "width": 1, "msb": 0, "lsb": 0, "show_name": false, "show_pin_number": false }
+  ],
+  "params": [],
+  "binding": {
+    "kind": "verilator_dcosim",
+    "top_module": "bit_inv",
+    "source_files": ["models/verilog/bit_inv.sv"],
+    "port_map": [
+      { "pin_id": "a", "port_name": "a", "msb": 0, "lsb": 0 },
+      { "pin_id": "y", "port_name": "y", "msb": 0, "lsb": 0 }
+    ],
+    "module_params": {},
+    "clk_hint_hz": 0.0
+  }
+}

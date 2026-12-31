@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "ws:rtl:bus_counter",
+  "name": "4-Bit Bus Counter",
+  "category": "rtl",
+  "description": "Synchronous parameterizable binary counter with terminal count output.",
+  "tags": ["verilog", "counter", "bus", "digital"],
+  "ref_prefix": "U",
+  "domain": "digital",
+  "backend": "verilator_dcosim",
+  "origin": { "x": 0, "y": 0 },
+  "bbox": { "x": -40, "y": -30, "w": 80, "h": 60 },
+  "allow_rotate": true,
+  "allow_mirror": false,
+  "primitives": [
+    { "type": "rect", "x": -30, "y": -30, "w": 60, "h": 60, "stroke_width": 2.0, "stroke_style": "solid", "color_role": "body", "fill": "body" },
+    { "type": "line", "x1": -40, "y1": -10, "x2": -30, "y2": -10, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": -40, "y1": 10, "x2": -30, "y2": 10, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 30, "y1": -10, "x2": 40, "y2": -10, "stroke_width": 2.0, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 30, "y1": 10, "x2": 40, "y2": 10, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "text", "x": 0, "y": -36, "text": "{REF}", "stroke_width": 1.0, "stroke_style": "solid", "color_role": "accent", "fill": "none", "font_size": 9 }
+  ],
+  "pins": [
+    { "id": "clk", "name": "clk", "x": -40, "y": -10, "orientation": "left", "direction": "input", "domain": "digital", "width": 1, "msb": 0, "lsb": 0, "show_name": true, "show_pin_number": false },
+    { "id": "en", "name": "en", "x": -40, "y": 10, "orientation": "left", "direction": "input", "domain": "digital", "width": 1, "msb": 0, "lsb": 0, "show_name": true, "show_pin_number": false },
+    { "id": "q", "name": "q[3:0]", "x": 40, "y": -10, "orientation": "right", "direction": "output", "domain": "digital", "width": 4, "msb": 3, "lsb": 0, "show_name": true, "show_pin_number": false },
+    { "id": "tc", "name": "tc", "x": 40, "y": 10, "orientation": "right", "direction": "output", "domain": "digital", "width": 1, "msb": 0, "lsb": 0, "show_name": true, "show_pin_number": false }
+  ],
+  "params": [
+    { "name": "WIDTH", "type": "int", "default": "4", "unit": "", "show_on_schematic": false }
+  ],
+  "binding": {
+    "kind": "verilator_dcosim",
+    "top_module": "bus_counter",
+    "source_files": ["models/verilog/bus_counter.sv"],
+    "port_map": [
+      { "pin_id": "clk", "port_name": "clk", "msb": 0, "lsb": 0 },
+      { "pin_id": "en", "port_name": "en", "msb": 0, "lsb": 0 },
+      { "pin_id": "q", "port_name": "q", "msb": 3, "lsb": 0 },
+      { "pin_id": "tc", "port_name": "tc", "msb": 0, "lsb": 0 }
+    ],
+    "module_params": { "WIDTH": "4" },
+    "clk_hint_hz": 1000000.0
+  }
+}

@@ -1,3 +1,4 @@
+#include "core/model/symbol_definition.hpp"
 #include "sim/verilator_driver/verilator_driver.hpp"
 
 #include <algorithm>
@@ -20,68 +21,24 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string quote_arg(const std::string& arg) {
-    return "\"" + arg + "\"";
-}
-
-std::pair<int, std::string> exec_capture(const std::string& cmd) {
-    std::string full = cmd + " 2>&1";
-#ifdef _WIN32
-    // cmd.exe strips outer quotes when a command starts and ends with quotes.
-    std::string shell_cmd = "\"" + full + "\"";
-    FILE* pipe = _popen(shell_cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(full.c_str(), "r");
-#endif
-    if (!pipe) return {-1, "Failed to spawn process: " + cmd};
-    std::string out;
-    std::array<char, 4096> buf{};
-    while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe)) {
-        out += buf.data();
+void assert_safe_path_arg(const std::string& arg) {
+    for (unsigned char c : arg) {
+        if (c < 32 || c == '"' || c == '`' || c == '$' || c == ';' ||
+            c == '%' || c == '|' || c == '<' || c == '>') {
+            throw std::runtime_error("PATH_TRAVERSAL: Unsafe character in command path: " + arg);
+        }
     }
-#ifdef _WIN32
-    int rc = _pclose(pipe);
-#else
-    int rc = pclose(pipe);
-#endif
-    return {rc, out};
 }
 
 std::string find_on_path(const char* name) {
 #ifdef _WIN32
-    auto [rc, out] = exec_capture(std::string("where ") + name);
+    auto [rc, out] = detail::exec_capture(std::string("where ") + name);
 #else
-    auto [rc, out] = exec_capture(std::string("command -v ") + name);
+    auto [rc, out] = detail::exec_capture(std::string("command -v ") + name);
 #endif
     if (rc != 0) return {};
     auto nl = out.find_first_of("\r\n");
     return (nl == std::string::npos) ? out : out.substr(0, nl);
-}
-
-std::string find_verilator_exe() {
-#ifdef _WIN32
-    if (auto p = find_on_path("verilator_bin"); !p.empty()) return p;
-    if (auto p = find_on_path("verilator_bin.exe"); !p.empty()) return p;
-#endif
-    if (auto p = find_on_path("verilator"); !p.empty()) return p;
-    return {};
-}
-
-std::string find_verilator_root(const std::string& verilator_exe) {
-    if (const char* env = std::getenv("VERILATOR_ROOT"); env && *env && fs::exists(env)) {
-        return env;
-    }
-    if (!verilator_exe.empty()) {
-        fs::path p(verilator_exe);
-        auto cand = p.parent_path().parent_path() / "share" / "verilator";
-        if (fs::exists(cand / "include" / "verilated.cpp")) return cand.string();
-    }
-#ifndef _WIN32
-    for (const char* cand : {"/usr/share/verilator", "/usr/local/share/verilator"}) {
-        if (fs::exists(fs::path(cand) / "include" / "verilated.cpp")) return cand;
-    }
-#endif
-    return {};
 }
 
 std::string find_cxx_compiler() {
@@ -215,13 +172,20 @@ void accept_input(struct co_info* pinfo, unsigned int index, Digital_t* vp) {
 
     // Emit input handling (MSB-first matching ngspice d_cosim convention).
     for (const auto& p : ports) {
+        const int bits = p.bit_count();
+        if (bits > 64) {
+            throw std::runtime_error("INVALID_SCHEMA: Verilog port '" + p.name + "' exceeds 64-bit d_cosim shim limit (" + std::to_string(bits) + " bits).");
+        }
+    }
+    for (const auto& p : ports) {
         if (p.direction != VerilogPort::Direction::Input) continue;
         const int bits = p.bit_count();
         out << "    if (index < " << bits << "u) {\n";
         if (bits == 1 && p.msb == 0 && p.lsb == 0) {
             out << "        top->" << p.name << " = static_cast<std::decay_t<decltype(top->" << p.name << ")>>(val);\n";
         } else {
-            out << "        const uint64_t mask = 1ULL << (" << p.msb << " - static_cast<int>(index));\n"
+            const char* op = (p.msb >= p.lsb) ? "-" : "+";
+            out << "        const uint64_t mask = 1ULL << (" << p.msb << " " << op << " static_cast<int>(index));\n"
                 << "        if (val) top->" << p.name << " |= mask; else top->" << p.name << " &= ~mask;\n";
         }
         out << "        return;\n"
@@ -247,7 +211,8 @@ void accept_input(struct co_info* pinfo, unsigned int index, Digital_t* vp) {
         if (bits == 1 && p.msb == 0 && p.lsb == 0) {
             out << "        top->" << p.name << " = static_cast<std::decay_t<decltype(top->" << p.name << ")>>(val);\n";
         } else {
-            out << "        const uint64_t mask = 1ULL << (" << p.msb << " - static_cast<int>(index));\n"
+            const char* op = (p.msb >= p.lsb) ? "-" : "+";
+            out << "        const uint64_t mask = 1ULL << (" << p.msb << " " << op << " static_cast<int>(index));\n"
                 << "        if (val) top->" << p.name << " |= mask; else top->" << p.name << " &= ~mask;\n";
         }
         out << "        st->prev_out[offset + index] = static_cast<uint8_t>(val);\n"
@@ -272,7 +237,10 @@ void scan_outputs(struct co_info* pinfo, ShimState* st, bool& changed) {
     auto emit_scan = [&](VerilogPort::Direction dir) {
         for (const auto& p : ports) {
             if (p.direction != dir) continue;
-            out << "    for (int i = " << p.msb << "; i >= " << p.lsb << "; --i) {\n"
+            const bool desc = (p.msb >= p.lsb);
+            out << "    for (int i = " << p.msb << "; "
+                << (desc ? "i >= " : "i <= ") << p.lsb << "; "
+                << (desc ? "--i" : "++i") << ") {\n"
                 << "        const uint8_t bit = ((static_cast<uint64_t>(top->" << p.name
                 << ") >> i) & 1ULL) ? 1u : 0u;\n"
                 << "        if (bit != st->prev_out[idx]) {\n"
@@ -372,8 +340,66 @@ extern "C" void Cosim_setup(struct co_info* pinfo) {
 
 } // namespace
 
+namespace detail {
+
+std::string quote_arg(const std::string& arg) {
+    assert_safe_path_arg(arg);
+    return "\"" + arg + "\"";
+}
+
+std::pair<int, std::string> exec_capture(const std::string& cmd) {
+    std::string full = cmd + " 2>&1";
+#ifdef _WIN32
+    // cmd.exe strips outer quotes when a command starts and ends with quotes.
+    std::string shell_cmd = "\"" + full + "\"";
+    FILE* pipe = _popen(shell_cmd.c_str(), "r");
+#else
+    FILE* pipe = popen(full.c_str(), "r");
+#endif
+    if (!pipe) return {-1, "Failed to spawn process: " + cmd};
+    std::string out;
+    std::array<char, 4096> buf{};
+    while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe)) {
+        out += buf.data();
+    }
+#ifdef _WIN32
+    int rc = _pclose(pipe);
+#else
+    int rc = pclose(pipe);
+#endif
+    return {rc, out};
+}
+
+std::string find_verilator_exe() {
+#ifdef _WIN32
+    if (auto p = find_on_path("verilator_bin"); !p.empty()) return p;
+    if (auto p = find_on_path("verilator_bin.exe"); !p.empty()) return p;
+#endif
+    if (auto p = find_on_path("verilator"); !p.empty()) return p;
+    return {};
+}
+
+std::string find_verilator_root(const std::string& verilator_exe) {
+    if (const char* env = std::getenv("VERILATOR_ROOT"); env && *env && fs::exists(env)) {
+        return env;
+    }
+    if (!verilator_exe.empty()) {
+        fs::path p(verilator_exe);
+        auto cand = p.parent_path().parent_path() / "share" / "verilator";
+        if (fs::exists(cand / "include" / "verilated.cpp")) return cand.string();
+    }
+#ifndef _WIN32
+    for (const char* cand : {"/usr/share/verilator", "/usr/local/share/verilator"}) {
+        if (fs::exists(fs::path(cand) / "include" / "verilated.cpp")) return cand;
+    }
+#endif
+    return {};
+}
+
+} // namespace detail
+
 bool VerilatorDriver::is_available() {
-    return !find_verilator_exe().empty() && !find_cxx_compiler().empty();
+    return !detail::find_verilator_exe().empty() && !find_cxx_compiler().empty();
 }
 
 std::vector<VerilogPort> VerilatorDriver::parse_ports(const std::string& header_text) {
@@ -422,11 +448,11 @@ CompiledVerilogModule VerilatorDriver::compile(const std::string& verilog_path,
     if (!fs::exists(verilog_path)) {
         throw std::runtime_error("Verilog source not found: " + verilog_path);
     }
-    const std::string verilator_exe = find_verilator_exe();
+    const std::string verilator_exe = detail::find_verilator_exe();
     if (verilator_exe.empty()) {
         throw std::runtime_error("verilator executable not found on PATH.");
     }
-    const std::string vroot = find_verilator_root(verilator_exe);
+    const std::string vroot = detail::find_verilator_root(verilator_exe);
     if (vroot.empty()) {
         throw std::runtime_error("VERILATOR_ROOT could not be located.");
     }
@@ -443,6 +469,9 @@ CompiledVerilogModule VerilatorDriver::compile(const std::string& verilog_path,
 
     const fs::path src_path = fs::absolute(verilog_path);
     const std::string mod_name = opts.module_name.empty() ? src_path.stem().string() : opts.module_name;
+    if (!mixsim::core::is_safe_identifier(mod_name)) {
+        throw std::runtime_error("INVALID_SCHEMA: Unsafe Verilog module name identifier: " + mod_name);
+    }
     const fs::path out_dir = opts.out_dir.empty()
         ? (fs::temp_directory_path() / ("mixsim_vl_" + mod_name))
         : fs::absolute(opts.out_dir);
@@ -450,20 +479,20 @@ CompiledVerilogModule VerilatorDriver::compile(const std::string& verilog_path,
 
     // 1. Run Verilator to translate Verilog -> C++ (no make/perl required).
     std::ostringstream vcmd;
-    vcmd << quote_arg(verilator_exe)
-         << " --cc -Mdir " << quote_arg(out_dir.string())
+    vcmd << detail::quote_arg(verilator_exe)
+         << " --cc -Mdir " << detail::quote_arg(out_dir.string())
          << " --prefix Vlng";
     if (opts.enable_timing) vcmd << " --timing";
     else vcmd << " --no-timing";
     for (const auto& inc : opts.include_dirs) {
-        vcmd << " -I" << quote_arg(inc);
+        vcmd << " -I" << detail::quote_arg(inc);
     }
-    vcmd << " " << quote_arg(src_path.string());
+    vcmd << " " << detail::quote_arg(src_path.string());
     for (const auto& extra : opts.extra_verilog_files) {
-        vcmd << " " << quote_arg(fs::absolute(extra).string());
+        vcmd << " " << detail::quote_arg(fs::absolute(extra).string());
     }
 
-    auto [vrc, vout] = exec_capture(vcmd.str());
+    auto [vrc, vout] = detail::exec_capture(vcmd.str());
     if (vrc != 0) {
         throw std::runtime_error("Verilator failed:\n" + vcmd.str() + "\n" + vout);
     }
@@ -471,6 +500,11 @@ CompiledVerilogModule VerilatorDriver::compile(const std::string& verilog_path,
     // 2. Parse ports and generated source list.
     const std::string header_text = read_file(out_dir / "Vlng.h");
     const std::vector<VerilogPort> ports = parse_ports(header_text);
+    for (const auto& p : ports) {
+        if (!mixsim::core::is_safe_identifier(p.name)) {
+            throw std::runtime_error("INVALID_SCHEMA: Unsafe Verilog port name: " + p.name);
+        }
+    }
     const MkInfo mk = parse_classes_mk(read_file(out_dir / "Vlng_classes.mk"));
 
     // 3. Generate safe per-instance d_cosim shim.
@@ -486,28 +520,28 @@ CompiledVerilogModule VerilatorDriver::compile(const std::string& verilog_path,
     const fs::path v_vltstd = v_inc / "vltstd";
 
     std::ostringstream ccmd;
-    ccmd << quote_arg(cxx) << " -std=c++20 -O2 -shared";
+    ccmd << detail::quote_arg(cxx) << " -std=c++20 -O2 -shared";
 #ifndef _WIN32
     ccmd << " -fPIC";
 #endif
     if (mk.has_timing) ccmd << " -fcoroutines";
-    ccmd << " -I" << quote_arg(out_dir.string())
-         << " -I" << quote_arg(v_inc.string())
-         << " -I" << quote_arg(v_vltstd.string())
-         << " " << quote_arg(shim_cpp);
+    ccmd << " -I" << detail::quote_arg(out_dir.string())
+         << " -I" << detail::quote_arg(v_inc.string())
+         << " -I" << detail::quote_arg(v_vltstd.string())
+         << " " << detail::quote_arg(shim_cpp);
 
     for (const auto& name : mk.model_sources) {
-        ccmd << " " << quote_arg((out_dir / (name + ".cpp")).string());
+        ccmd << " " << detail::quote_arg((out_dir / (name + ".cpp")).string());
     }
     for (const auto& name : mk.global_sources) {
-        ccmd << " " << quote_arg((v_inc / (name + ".cpp")).string());
+        ccmd << " " << detail::quote_arg((v_inc / (name + ".cpp")).string());
     }
-    ccmd << " -o " << quote_arg(lib_path.string());
+    ccmd << " -o " << detail::quote_arg(lib_path.string());
 #ifndef _WIN32
     ccmd << " -pthread";
 #endif
 
-    auto [crc, cout] = exec_capture(ccmd.str());
+    auto [crc, cout] = detail::exec_capture(ccmd.str());
     if (crc != 0) {
         throw std::runtime_error("Verilator C++ build failed:\n" + ccmd.str() + "\n" + cout);
     }

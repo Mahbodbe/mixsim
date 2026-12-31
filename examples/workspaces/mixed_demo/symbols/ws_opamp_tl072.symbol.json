@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "id": "ws:opamp:tl072",
+  "name": "TL072 Op-Amp",
+  "category": "opamp",
+  "description": "Low-noise JFET-input operational amplifier behavioral model.",
+  "tags": ["opamp", "jfet", "analog"],
+  "ref_prefix": "U",
+  "domain": "analog",
+  "backend": "ngspice_subckt",
+  "origin": { "x": 0, "y": 0 },
+  "bbox": { "x": -40, "y": -30, "w": 80, "h": 60 },
+  "allow_rotate": true,
+  "allow_mirror": true,
+  "primitives": [
+    {
+      "type": "polygon",
+      "points": [
+        { "x": -30, "y": -30 },
+        { "x": -30, "y": 30 },
+        { "x": 30, "y": 0 }
+      ],
+      "stroke_width": 2.0,
+      "stroke_style": "solid",
+      "color_role": "body",
+      "fill": "none"
+    },
+    { "type": "line", "x1": -40, "y1": -10, "x2": -30, "y2": -10, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": -40, "y1": 10, "x2": -30, "y2": 10, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 30, "y1": 0, "x2": 40, "y2": 0, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 0, "y1": -30, "x2": 0, "y2": -15, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "line", "x1": 0, "y1": 15, "x2": 0, "y2": 30, "stroke_width": 1.5, "stroke_style": "solid", "color_role": "pin", "fill": "none" },
+    { "type": "text", "x": -24, "y": -10, "text": "+", "stroke_width": 1.0, "stroke_style": "solid", "color_role": "body", "fill": "none", "font_size": 10 },
+    { "type": "text", "x": -24, "y": 10, "text": "-", "stroke_width": 1.0, "stroke_style": "solid", "color_role": "body", "fill": "none", "font_size": 10 },
+    { "type": "text", "x": -6, "y": -36, "text": "{REF}", "stroke_width": 1.0, "stroke_style": "solid", "color_role": "accent", "fill": "none", "font_size": 9 }
+  ],
+  "pins": [
+    { "id": "IN+", "name": "+", "x": -40, "y": -10, "orientation": "left", "direction": "input", "domain": "analog", "width": 1, "msb": 0, "lsb": 0, "show_name": false, "show_pin_number": false },
+    { "id": "IN-", "name": "-", "x": -40, "y": 10, "orientation": "left", "direction": "input", "domain": "analog", "width": 1, "msb": 0, "lsb": 0, "show_name": false, "show_pin_number": false },
+    { "id": "VCC+", "name": "V+", "x": 0, "y": -30, "orientation": "top", "direction": "power", "domain": "analog", "width": 1, "msb": 0, "lsb": 0, "show_name": true, "show_pin_number": false },
+    { "id": "VCC-", "name": "V-", "x": 0, "y": 30, "orientation": "bottom", "direction": "power", "domain": "analog", "width": 1, "msb": 0, "lsb": 0, "show_name": true, "show_pin_number": false },
+    { "id": "OUT", "name": "OUT", "x": 40, "y": 0, "orientation": "right", "direction": "output", "domain": "analog", "width": 1, "msb": 0, "lsb": 0, "show_name": false, "show_pin_number": false }
+  ],
+  "params": [],
+  "binding": {
+    "kind": "ngspice_subckt",
+    "subckt_name": "TL072",
+    "subckt_file": "models/spice/tl072.lib",
+    "pin_order": ["IN+", "IN-", "VCC+", "VCC-", "OUT"],
+    "default_params": {}
+  }
+}
